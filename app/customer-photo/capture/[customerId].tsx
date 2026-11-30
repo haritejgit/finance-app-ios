@@ -1,0 +1,183 @@
+import { useLocalSearchParams, router } from "expo-router";
+import React, { useEffect, useRef, useState } from "react";
+import { ActivityIndicator, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { CameraView, useCameraPermissions, type CameraMountError } from "expo-camera";
+import { Image } from "expo-image";
+import * as Crypto from "expo-crypto";
+import * as ExpoLinking from "expo-linking";
+import { SafeAreaView } from "react-native-safe-area-context";
+import { beginGoogleDriveOAuth, loadCustomerPhotoContext, loadGoogleDriveConnection, photoErrorMessage, uploadCustomerPhoto } from "../../../src/customer-photos";
+
+export default function CustomerPhotoCaptureScreen() {
+  const params = useLocalSearchParams<{ customerId: string; bookNumber?: string; transactionId?: string; driveConnection?: string }>();
+  const customerId = Array.isArray(params.customerId) ? params.customerId[0] : params.customerId;
+  const requestedBook = Array.isArray(params.bookNumber) ? params.bookNumber[0] : params.bookNumber;
+  const transactionId = Array.isArray(params.transactionId) ? params.transactionId[0] : params.transactionId;
+  const driveConnectionResult = Array.isArray(params.driveConnection) ? params.driveConnection[0] : params.driveConnection;
+  const cameraRef = useRef<CameraView>(null);
+  const [permission, requestPermission] = useCameraPermissions();
+  const [customer, setCustomer] = useState<{ customerId: string; customerName: string; bookNumber: string } | null>(null);
+  const [loadingCustomer, setLoadingCustomer] = useState(true);
+  const [driveEmail, setDriveEmail] = useState("");
+  const [loadingDrive, setLoadingDrive] = useState(true);
+  const [connectingDrive, setConnectingDrive] = useState(false);
+  const [consent, setConsent] = useState(false);
+  const [imageBase64, setImageBase64] = useState<string | null>(null);
+  const [imageUri, setImageUri] = useState<string | null>(null);
+  const [cameraError, setCameraError] = useState("");
+  const [message, setMessage] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [uploadKey] = useState(() => Crypto.randomUUID());
+
+  useEffect(() => {
+    let active = true;
+    if (!customerId) { setLoadingCustomer(false); setCameraError("Customer record not found."); return; }
+    loadCustomerPhotoContext(customerId, requestedBook)
+      .then((context) => { if (active) setCustomer(context); })
+      .catch((error) => { if (active) setCameraError(photoErrorMessage(error)); })
+      .finally(() => { if (active) setLoadingCustomer(false); });
+    loadGoogleDriveConnection()
+      .then((connection) => { if (active) setDriveEmail(connection.connected ? connection.email : ""); })
+      .catch((error) => { if (active) setMessage(photoErrorMessage(error)); })
+      .finally(() => { if (active) setLoadingDrive(false); });
+    if (driveConnectionResult === "connected") setMessage("Google Drive connected. Your photos will be saved to this account.");
+    if (driveConnectionResult === "cancelled") setMessage("Google sign-in was cancelled. Connect an account to continue.");
+    if (driveConnectionResult === "failed") setMessage("Google Drive could not be connected. Check the setup and try again.");
+    if (driveConnectionResult) setConnectingDrive(false);
+    return () => { active = false; };
+  }, [customerId, requestedBook, driveConnectionResult]);
+
+  const connectGoogleDrive = async () => {
+    if (!customerId || connectingDrive) return;
+    setConnectingDrive(true);
+    setMessage("");
+    try {
+      let returnUrl: string;
+      if (Platform.OS === "web" && typeof window !== "undefined") {
+        returnUrl = `${window.location.origin}${window.location.pathname}${window.location.search}`;
+      } else {
+        returnUrl = ExpoLinking.createURL(`customer-photo/capture/${encodeURIComponent(customerId)}`, {
+          isTripleSlashed: true,
+          queryParams: { bookNumber: requestedBook, transactionId },
+        });
+      }
+      const authorizationUrl = await beginGoogleDriveOAuth(customerId, returnUrl);
+      if (Platform.OS === "web" && typeof window !== "undefined") window.location.assign(authorizationUrl);
+      else await Linking.openURL(authorizationUrl);
+    } catch (error) {
+      setMessage(photoErrorMessage(error));
+      setConnectingDrive(false);
+    }
+  };
+
+  const capture = async () => {
+    setMessage("");
+    try {
+      if (!cameraRef.current) throw new Error("Camera is not ready. Please wait and try again.");
+      const photo = await cameraRef.current.takePictureAsync({ quality: 0.72, base64: true, exif: false });
+      if (!photo.base64) throw new Error("The camera did not return an image. Please try again.");
+      setImageBase64(photo.base64);
+      setImageUri(photo.uri);
+    } catch (error) { setMessage(photoErrorMessage(error)); }
+  };
+
+  const confirmUpload = async () => {
+    if (!customer || !imageBase64 || !consent || uploading) return;
+    setUploading(true);
+    setMessage("");
+    try {
+      await uploadCustomerPhoto({
+        customerId: customer.customerId,
+        bookNumber: customer.bookNumber,
+        transactionId: transactionId || undefined,
+        idempotencyKey: uploadKey,
+        imageBase64,
+        consent,
+      });
+      setMessage("Photo saved securely for this customer.");
+      setTimeout(() => router.replace(`/profile/${encodeURIComponent(customer.customerId)}`), 900);
+    } catch (error) { setMessage(photoErrorMessage(error)); }
+    finally { setUploading(false); }
+  };
+
+  const onCameraError = (event: CameraMountError) => setCameraError(event.message || "Camera unavailable. Check camera permission and try again.");
+
+  return (
+    <SafeAreaView style={styles.safe}>
+      <ScrollView contentContainerStyle={styles.page}>
+        <Pressable style={styles.back} onPress={() => router.back()}><Text style={styles.backText}>‹  Back to customer</Text></Pressable>
+        <Text style={styles.eyebrow}>CUSTOMER RECORD</Text>
+        <Text style={styles.title}>Take customer photo</Text>
+        {loadingCustomer ? <ActivityIndicator size="large" color="#1565C0" /> : customer ? (
+          <View style={styles.identity}>
+            <Text style={styles.customerName}>{customer.customerName}</Text>
+            <Text style={styles.bookNumber}>Book No. {customer.bookNumber}</Text>
+          </View>
+        ) : null}
+
+        {loadingDrive ? <ActivityIndicator size="small" color="#1565C0" /> : null}
+        {customer && !loadingDrive && !driveEmail ? (
+          <View style={styles.permissionBox}>
+            <Text style={styles.accountHeading}>Choose where customer photos will be saved</Text>
+            <Text style={styles.helper}>Sign in to the Google account that owns the Drive you want to use. We will create a private Customers folder there. This connection is saved for your finance app account.</Text>
+            <Pressable disabled={connectingDrive} style={[styles.primaryButton, connectingDrive && styles.disabled]} onPress={() => void connectGoogleDrive()}>
+              {connectingDrive ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Choose Google account</Text>}
+            </Pressable>
+          </View>
+        ) : null}
+        {customer && !loadingDrive && driveEmail ? (
+          <View style={styles.accountBanner}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.accountLabel}>Photos save to Customers in</Text>
+              <Text style={styles.accountEmail}>{driveEmail}</Text>
+            </View>
+            <Pressable disabled={connectingDrive} onPress={() => void connectGoogleDrive()}>
+              <Text style={styles.changeAccount}>{connectingDrive ? "Opening…" : "Change"}</Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {customer && driveEmail ? <Pressable style={styles.consentRow} onPress={() => setConsent((value) => !value)} accessibilityRole="checkbox" accessibilityState={{ checked: consent }}>
+          <View style={[styles.checkbox, consent && styles.checkboxChecked]}>{consent ? <Text style={styles.check}>✓</Text> : null}</View>
+          <Text style={styles.consentText}>The customer understands and agrees that this photo will be stored securely as a loan disbursement or renewal record.</Text>
+        </Pressable> : null}
+
+        {customer && driveEmail && consent && !imageUri ? (
+          permission?.granted ? <CameraView ref={cameraRef} style={styles.camera} facing="back" onMountError={onCameraError} /> : (
+            <View style={styles.permissionBox}>
+              <Text style={styles.helper}>Camera access is needed to take this photo. No other image will be substituted.</Text>
+              {permission?.canAskAgain === false ? <Text style={styles.helper}>Camera permission is blocked for this site. Enable it in browser settings, then reopen this page.</Text> : null}
+              <Pressable disabled={permission?.canAskAgain === false} style={[styles.secondaryButton, permission?.canAskAgain === false && styles.disabled]} onPress={() => { setCameraError(""); void requestPermission(); }}><Text style={styles.secondaryText}>Allow camera access</Text></Pressable>
+            </View>
+          )
+        ) : imageUri ? <Image source={{ uri: imageUri }} style={styles.preview} contentFit="contain" /> : (
+          <View style={styles.permissionBox}><Text style={styles.helper}>Confirm consent to open the rear camera. The photo will not upload until you confirm it.</Text></View>
+        )}
+        {cameraError ? <Text style={styles.error}>{cameraError}</Text> : null}
+        {message ? <Text style={message.startsWith("Photo saved") || message.startsWith("Google Drive connected") ? styles.success : styles.error}>{message}</Text> : null}
+
+        {customer && driveEmail && consent && !imageUri ? <Pressable disabled={!permission?.granted} style={[styles.primaryButton, !permission?.granted && styles.disabled]} onPress={() => void capture()}><Text style={styles.primaryText}>Capture photo</Text></Pressable> : null}
+        {imageUri ? <View style={styles.actions}>
+          <Pressable disabled={uploading} style={styles.secondaryButton} onPress={() => { setImageUri(null); setImageBase64(null); setMessage(""); }}><Text style={styles.secondaryText}>Retake</Text></Pressable>
+          <Pressable disabled={uploading || !consent} style={[styles.primaryButton, styles.uploadButton]} onPress={() => void confirmUpload()}>
+            {uploading ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Confirm & upload</Text>}
+          </Pressable>
+        </View> : null}
+        <Text style={styles.footer}>Your photo is watermarked with the verified customer name and book number before it is stored.</Text>
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: { flex: 1, backgroundColor: "#F4F7FB" }, page: { width: "100%", maxWidth: 680, alignSelf: "center", padding: 20, paddingBottom: 36, gap: 16 },
+  back: { paddingVertical: 8, alignSelf: "flex-start" }, backText: { color: "#1565C0", fontSize: 16, fontWeight: "700" },
+  eyebrow: { color: "#546E7A", fontWeight: "800", letterSpacing: 1.5, fontSize: 12, marginTop: 8 }, title: { color: "#0D1B2A", fontSize: 28, fontWeight: "800", marginTop: -12 },
+  identity: { backgroundColor: "#E3F2FD", borderRadius: 14, padding: 16, borderWidth: 1, borderColor: "#B9DAF7" }, customerName: { color: "#0D1B2A", fontSize: 20, fontWeight: "800" }, bookNumber: { color: "#1565C0", fontSize: 16, fontWeight: "700", marginTop: 4 },
+  accountHeading: { color: "#0D1B2A", fontSize: 17, fontWeight: "800", textAlign: "center" }, accountBanner: { flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: "#E8F5E9", borderWidth: 1, borderColor: "#B7D9BA", borderRadius: 14, padding: 14 }, accountLabel: { color: "#3F5C45", fontSize: 12, fontWeight: "600" }, accountEmail: { color: "#1B5E20", fontSize: 15, fontWeight: "800", marginTop: 3 }, changeAccount: { color: "#1565C0", fontSize: 14, fontWeight: "800", padding: 8 },
+  consentRow: { flexDirection: "row", alignItems: "flex-start", gap: 12, backgroundColor: "#fff", borderRadius: 14, padding: 15, borderWidth: 1, borderColor: "#DCE4EB" }, checkbox: { width: 24, height: 24, borderRadius: 6, borderWidth: 2, borderColor: "#607D8B", alignItems: "center", justifyContent: "center" }, checkboxChecked: { borderColor: "#1565C0", backgroundColor: "#1565C0" }, check: { color: "#fff", fontWeight: "900" }, consentText: { flex: 1, color: "#263746", lineHeight: 21, fontSize: 14 },
+  camera: { width: "100%", height: 420, borderRadius: 16, overflow: "hidden", backgroundColor: "#0D1B2A" }, preview: { width: "100%", height: 420, borderRadius: 16, backgroundColor: "#0D1B2A" },
+  permissionBox: { minHeight: 180, backgroundColor: "#fff", borderRadius: 16, borderWidth: 1, borderColor: "#DCE4EB", alignItems: "center", justifyContent: "center", padding: 22, gap: 14 }, helper: { color: "#546E7A", textAlign: "center", lineHeight: 22 },
+  primaryButton: { minHeight: 54, borderRadius: 13, backgroundColor: "#1565C0", alignItems: "center", justifyContent: "center", paddingHorizontal: 20 }, primaryText: { color: "#fff", fontWeight: "800", fontSize: 16 }, disabled: { opacity: 0.45 }, secondaryButton: { minHeight: 52, borderRadius: 13, borderWidth: 1, borderColor: "#1565C0", alignItems: "center", justifyContent: "center", paddingHorizontal: 20 }, secondaryText: { color: "#1565C0", fontWeight: "800", fontSize: 16 },
+  actions: { flexDirection: "row", gap: 12 }, uploadButton: { flex: 1 }, error: { color: "#B42318", backgroundColor: "#FEECEB", borderRadius: 10, padding: 12, lineHeight: 20 }, success: { color: "#1B5E20", backgroundColor: "#E8F5E9", borderRadius: 10, padding: 12 }, footer: { textAlign: "center", color: "#607D8B", fontSize: 12, lineHeight: 18, marginTop: 8 },
+});

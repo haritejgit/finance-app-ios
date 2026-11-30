@@ -371,6 +371,26 @@ service cloud.firestore {
       allow delete: if ownsExistingDoc();
     }
 
+    // Customer photo metadata and Drive access are mediated by authenticated
+    // Cloud Functions. The browser must never read Drive IDs directly.
+    match /customer_photos/{photoId} {
+      allow read, write: if false;
+    }
+    match /customer_photo_uploads/{uploadId} {
+      allow read, write: if false;
+    }
+    match /customer_photo_audit/{eventId} {
+      allow read, write: if false;
+    }
+    // Account tokens are held in Google Secret Manager, never in Firestore.
+    // These documents contain only connection metadata and one-time OAuth state.
+    match /google_drive_integrations/{uid} {
+      allow read, write: if false;
+    }
+    match /google_drive_oauth_states/{stateId} {
+      allow read, write: if false;
+    }
+
     match /loans/{docId} {
       allow read: if canReadDoc();
       allow create: if createsOwnDoc() && validLoanAmounts();

@@ -75,6 +75,7 @@ import { translateTelugu } from "../../src/exports";
 import { openCustomerLedgerPrint } from "../../src/exports";
 import { calculateCreditScore } from "../../src/credit-score";
 import { showToast } from "../../src/notify";
+import { loadCustomerPhotos, photoErrorMessage, type CustomerPhotoSummary } from "../../src/customer-photos";
 
 const noTextSelection = Platform.OS === "web" ? ({ userSelect: "none", WebkitUserSelect: "none" } as any) : undefined;
 
@@ -341,9 +342,13 @@ export default function ProfileScreen() {
   const { colors } = useTheme();
   const { language } = useLanguage();
   const loadRequestRef = useRef(0);
+  const photoLoadSequenceRef = useRef(0);
   const locationRequestRef = useRef(0);
   const paymentSavingRef = useRef(false);
   const [customer, setCustomer] = useState<Customer | null>(null);
+  const [customerPhotos, setCustomerPhotos] = useState<CustomerPhotoSummary[]>([]);
+  const [photoListError, setPhotoListError] = useState("");
+  const [photoListLoading, setPhotoListLoading] = useState(false);
   const [loan, setLoan] = useState<Loan | null>(null);
   const [payments, setPayments] = useState<any[]>([]);
   const [nestedTransactions, setNestedTransactions] = useState<any[]>([]);
@@ -1548,6 +1553,35 @@ export default function ProfileScreen() {
         .join("")
     : "CU";
   const fullAadhaar = customer?.aadhar ? `Aadhar ${customer.aadhar}` : "Aadhar not set";
+  const loadPhotos = useCallback(async () => {
+    if (!user?.uid || !activeCustomerId || (customer as any)?.isTemp) {
+      photoLoadSequenceRef.current += 1;
+      setCustomerPhotos([]);
+      setPhotoListLoading(false);
+      return;
+    }
+    const requestId = ++photoLoadSequenceRef.current;
+    setCustomerPhotos([]);
+    setPhotoListLoading(true);
+    setPhotoListError("");
+    try {
+      const photos = await loadCustomerPhotos(activeCustomerId);
+      if (photoLoadSequenceRef.current === requestId) setCustomerPhotos(photos);
+    } catch (error) {
+      if (photoLoadSequenceRef.current === requestId) setPhotoListError(photoErrorMessage(error));
+    } finally {
+      if (photoLoadSequenceRef.current === requestId) setPhotoListLoading(false);
+    }
+  }, [user?.uid, activeCustomerId, customer]);
+
+  useEffect(() => { void loadPhotos(); }, [loadPhotos]);
+
+  const openCustomerPhotoCapture = () => {
+    if (!customer || (customer as any).isTemp) return;
+    const query = new URLSearchParams({ bookNumber: String(customer.numericalId ?? "") });
+    if (localLoan?.id) query.set("transactionId", localLoan.id);
+    router.push(`/customer-photo/capture/${encodeURIComponent(customer.id)}?${query.toString()}` as any);
+  };
 
   return (
     <AnimatedScreen style={styles.root}>
@@ -1815,6 +1849,44 @@ export default function ProfileScreen() {
                 <Text selectable={false} style={[styles.actionLabel, styles.actionLabelRenew]}>Renew</Text>
               </Pressable>
             </View>
+
+            {!(customer as any).isTemp && (
+              <View style={{ backgroundColor: "#FFFFFF", borderWidth: 1, borderColor: "#DCE5EE", borderRadius: 16, padding: 16, marginTop: 14 }}>
+                <Text style={{ color: "#0D1B2A", fontSize: 17, fontWeight: "800", marginBottom: 5 }}>Customer photos</Text>
+                <Text style={{ color: "#546E7A", fontSize: 13, lineHeight: 19, marginBottom: 12 }}>Capture a consented photo as a disbursement or renewal record.</Text>
+                <View style={{ flexDirection: "row", gap: 10 }}>
+                  <Pressable onPress={openCustomerPhotoCapture} style={{ flex: 1, minHeight: 48, borderRadius: 11, backgroundColor: "#1565C0", alignItems: "center", justifyContent: "center", paddingHorizontal: 8 }}>
+                    <Text style={{ color: "#FFFFFF", fontWeight: "800" }}>Take Photo</Text>
+                  </Pressable>
+                  <Pressable
+                    disabled={customerPhotos.length === 0}
+                    onPress={() => customerPhotos[0] && router.push(`/customer-photo/view/${encodeURIComponent(customerPhotos[0].id)}` as any)}
+                    style={{ flex: 1, minHeight: 48, borderRadius: 11, backgroundColor: customerPhotos.length ? "#E3F2FD" : "#EFF2F5", borderWidth: 1, borderColor: customerPhotos.length ? "#B9DAF7" : "#DCE5EE", alignItems: "center", justifyContent: "center", paddingHorizontal: 8 }}
+                  >
+                    <Text style={{ color: customerPhotos.length ? "#1565C0" : "#82909B", fontWeight: "800" }}>View Photo</Text>
+                  </Pressable>
+                </View>
+                {photoListLoading ? <ActivityIndicator style={{ marginTop: 14 }} color="#1565C0" /> : null}
+                {photoListError ? <Pressable onPress={() => void loadPhotos()} style={{ paddingTop: 12 }}><Text style={{ color: "#B42318", lineHeight: 20 }}>{photoListError}  Tap to retry.</Text></Pressable> : null}
+                {!photoListLoading && !photoListError && customerPhotos.length === 0 ? (
+                  <Text style={{ color: "#607D8B", fontSize: 14, paddingTop: 14 }}>No photo uploaded for this customer yet. Take Photo to add one.</Text>
+                ) : null}
+                {customerPhotos.length > 0 ? (
+                  <View style={{ marginTop: 14, borderTopWidth: 1, borderTopColor: "#E6ECF1", paddingTop: 10 }}>
+                    <Text style={{ color: "#374957", fontSize: 13, fontWeight: "800", marginBottom: 4 }}>Photo history</Text>
+                    {customerPhotos.map((photo, index) => (
+                      <Pressable key={photo.id} onPress={() => router.push(`/customer-photo/view/${encodeURIComponent(photo.id)}` as any)} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 10, borderBottomWidth: index === customerPhotos.length - 1 ? 0 : 1, borderBottomColor: "#EEF2F5" }}>
+                        <View style={{ flex: 1, paddingRight: 10 }}>
+                          <Text style={{ color: "#263746", fontWeight: "700" }}>{photo.transactionType === "loan" ? `Loan record${photo.loanPrincipalAmount ? ` · Principal Rs.${Math.round(photo.loanPrincipalAmount).toLocaleString("en-IN")}` : ""}` : photo.transactionType === "renewal" ? "Renewal record" : "Customer photo"}</Text>
+                          <Text style={{ color: "#607D8B", fontSize: 12, marginTop: 3 }}>{photo.uploadedAt ? new Date(photo.uploadedAt).toLocaleString("en-IN") : "Date unavailable"}</Text>
+                        </View>
+                        <Text style={{ color: "#1565C0", fontWeight: "800" }}>View</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            )}
             
             <View style={styles.iconBar}>
               {isOwner && (
