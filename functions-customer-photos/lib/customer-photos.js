@@ -207,9 +207,10 @@ async function addVerifiedWatermark(input, customerName, bookNumber) {
     const resized = await (0, sharp_1.default)(image).metadata();
     const w = resized.width;
     const h = resized.height;
-    const fontSize = Math.max(20, Math.round(w * 0.035));
+    const fontSize = Math.max(16, Math.round(w * 0.018));
     const pad = Math.round(fontSize * 0.65);
-    const maxChars = Math.max(16, Math.floor((w - pad * 2) / (fontSize * 0.6)));
+    const badgeWidth = Math.min(Math.round(w * 0.68), 760);
+    const maxChars = Math.max(12, Math.floor((badgeWidth - pad * 2) / (fontSize * 0.58)));
     const wrap = (value, limit) => {
         const result = [];
         let line = "";
@@ -235,16 +236,17 @@ async function addVerifiedWatermark(input, customerName, bookNumber) {
             result.push(line);
         return result.length ? result : [""];
     };
-    const nameLines = wrap(customerName, Math.max(1, maxChars - "CUSTOMER NAME: ".length));
-    const textLines = [`CUSTOMER NAME: ${nameLines[0]}`, ...nameLines.slice(1), `BOOK NO: ${bookNumber}`];
-    const lineSpacing = Math.round(fontSize * 1.28);
-    const stripHeight = lineSpacing * textLines.length + pad * 2;
-    if (stripHeight >= h)
+    const nameLines = wrap(customerName, maxChars);
+    const textLines = [...nameLines, `Book No. ${bookNumber}`];
+    const lineSpacing = Math.round(fontSize * 1.3);
+    const badgeHeight = lineSpacing * textLines.length + pad * 2;
+    const margin = Math.max(10, Math.round(w * 0.012));
+    if (badgeHeight + margin * 2 >= h)
         throw new https_1.HttpsError("invalid-argument", "The customer name needs a larger camera image for a readable watermark.");
     const safeXml = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-    const labels = textLines.map((line, index) => `<text x="${pad}" y="${pad + fontSize + lineSpacing * index}" font-family="Arial, sans-serif" font-size="${fontSize}" font-weight="700" fill="#ffffff">${safeXml(line)}</text>`).join("");
-    const svg = Buffer.from(`<svg width="${w}" height="${stripHeight}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#101820" fill-opacity="0.78"/>${labels}</svg>`);
-    return (0, sharp_1.default)(image).composite([{ input: svg, left: 0, top: h - stripHeight }]).jpeg({ quality: 88, mozjpeg: true }).toBuffer();
+    const labels = textLines.map((line, index) => `<text x="${badgeWidth - pad}" y="${pad + fontSize + lineSpacing * index}" text-anchor="end" font-family="Arial, sans-serif" font-size="${fontSize}" font-weight="600" fill="#ffffff">${safeXml(line)}</text>`).join("");
+    const svg = Buffer.from(`<svg width="${badgeWidth}" height="${badgeHeight}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" rx="${Math.round(fontSize * 0.45)}" fill="#101820" fill-opacity="0.78"/>${labels}</svg>`);
+    return (0, sharp_1.default)(image).composite([{ input: svg, left: w - badgeWidth - margin, top: h - badgeHeight - margin }]).jpeg({ quality: 88, mozjpeg: true }).toBuffer();
 }
 exports.getGoogleDriveConnection = (0, https_1.onCall)({ region: REGION, serviceAccount: PHOTO_RUNTIME_SERVICE_ACCOUNT }, async (request) => {
     const uid = requireUid(request);
@@ -395,15 +397,17 @@ exports.uploadCustomerPhoto = (0, https_1.onCall)({ region: REGION, serviceAccou
     }
     const data = imageBase64.replace(/^data:image\/(jpeg|jpg|png);base64,/i, "");
     const source = Buffer.from(data, "base64");
-    if (!source.length || source.length > MAX_IMAGE_BYTES)
-        throw new https_1.HttpsError("invalid-argument", "Choose a valid JPEG or PNG camera photo up to 6 MB.");
+    if (!source.length)
+        throw new https_1.HttpsError("invalid-argument", "Choose a JPEG or PNG photo up to 6 MB.");
+    if (source.length > MAX_IMAGE_BYTES)
+        throw new https_1.HttpsError("invalid-argument", "This photo is larger than 6 MB. Choose a smaller photo or retake it at a lower resolution.");
     try {
         const imageInfo = await (0, sharp_1.default)(source, { failOn: "error" }).metadata();
         if (!imageInfo.width || !imageInfo.height || !["jpeg", "png"].includes(imageInfo.format ?? ""))
             throw new Error("Unsupported image.");
     }
     catch {
-        throw new https_1.HttpsError("invalid-argument", "Choose a valid JPEG or PNG camera photo up to 6 MB.");
+        throw new https_1.HttpsError("invalid-argument", "Choose a JPEG or PNG photo. Other image formats are not supported.");
     }
     const uploadRef = firestore().collection("customer_photo_uploads").doc(`${uid}_${idempotencyKey}`);
     const photoRef = firestore().collection("customer_photos").doc((0, node_crypto_1.createHash)("sha256").update(`${uid}:${idempotencyKey}`).digest("hex"));

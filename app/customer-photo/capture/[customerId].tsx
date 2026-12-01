@@ -2,6 +2,7 @@ import { useLocalSearchParams, router } from "expo-router";
 import React, { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { CameraView, useCameraPermissions, type CameraMountError } from "expo-camera";
+import * as ImagePicker from "expo-image-picker";
 import { Image } from "expo-image";
 import * as Crypto from "expo-crypto";
 import * as ExpoLinking from "expo-linking";
@@ -24,6 +25,8 @@ export default function CustomerPhotoCaptureScreen() {
   const [consent, setConsent] = useState(false);
   const [imageBase64, setImageBase64] = useState<string | null>(null);
   const [imageUri, setImageUri] = useState<string | null>(null);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [selectingPhoto, setSelectingPhoto] = useState(false);
   const [cameraError, setCameraError] = useState("");
   const [message, setMessage] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -74,11 +77,34 @@ export default function CustomerPhotoCaptureScreen() {
     setMessage("");
     try {
       if (!cameraRef.current) throw new Error("Camera is not ready. Please wait and try again.");
-      const photo = await cameraRef.current.takePictureAsync({ quality: 0.72, base64: true, exif: false });
+      const photo = await cameraRef.current.takePictureAsync({ quality: 0.5, base64: true, exif: false });
       if (!photo.base64) throw new Error("The camera did not return an image. Please try again.");
-      setImageBase64(photo.base64);
+      setImageBase64(photo.base64.replace(/^data:image\/(jpeg|jpg|png);base64,/i, ""));
       setImageUri(photo.uri);
+      setCameraOpen(false);
     } catch (error) { setMessage(photoErrorMessage(error)); }
+  };
+
+  const choosePhoto = async () => {
+    if (selectingPhoto) return;
+    setSelectingPhoto(true);
+    setMessage("");
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images"],
+        allowsEditing: false,
+        quality: 0.4,
+        base64: true,
+        exif: false,
+      });
+      if (result.canceled) return;
+      const selected = result.assets[0];
+      if (!selected?.base64) throw new Error("Could not read that photo. Choose a JPEG or PNG image and try again.");
+      setImageBase64(selected.base64.replace(/^data:image\/(jpeg|jpg|png);base64,/i, ""));
+      setImageUri(selected.uri);
+      setCameraOpen(false);
+    } catch (error) { setMessage(photoErrorMessage(error)); }
+    finally { setSelectingPhoto(false); }
   };
 
   const confirmUpload = async () => {
@@ -142,7 +168,7 @@ export default function CustomerPhotoCaptureScreen() {
           <Text style={styles.consentText}>The customer understands and agrees that this photo will be stored securely as a loan disbursement or renewal record.</Text>
         </Pressable> : null}
 
-        {customer && driveEmail && consent && !imageUri ? (
+        {customer && driveEmail && consent && !imageUri && cameraOpen ? (
           permission?.granted ? <CameraView ref={cameraRef} style={styles.camera} facing="back" onMountError={onCameraError} /> : (
             <View style={styles.permissionBox}>
               <Text style={styles.helper}>Camera access is needed to take this photo. No other image will be substituted.</Text>
@@ -151,19 +177,34 @@ export default function CustomerPhotoCaptureScreen() {
             </View>
           )
         ) : imageUri ? <Image source={{ uri: imageUri }} style={styles.preview} contentFit="contain" /> : (
-          <View style={styles.permissionBox}><Text style={styles.helper}>Confirm consent to open the rear camera. The photo will not upload until you confirm it.</Text></View>
+          <View style={styles.permissionBox}><Text style={styles.helper}>Choose Take photo to open your camera, or Upload photo to choose an existing JPEG or PNG. Nothing uploads until you confirm.</Text></View>
         )}
         {cameraError ? <Text style={styles.error}>{cameraError}</Text> : null}
         {message ? <Text style={message.startsWith("Photo saved") || message.startsWith("Google Drive connected") ? styles.success : styles.error}>{message}</Text> : null}
 
-        {customer && driveEmail && consent && !imageUri ? <Pressable disabled={!permission?.granted} style={[styles.primaryButton, !permission?.granted && styles.disabled]} onPress={() => void capture()}><Text style={styles.primaryText}>Capture photo</Text></Pressable> : null}
+        {customer && driveEmail && consent && !imageUri && !cameraOpen ? <View style={styles.actions}>
+          <Pressable disabled={selectingPhoto} style={[styles.secondaryButton, styles.choiceButton]} onPress={() => {
+            setMessage("");
+            if (!permission?.granted) {
+              if (permission?.canAskAgain === false) { setCameraError("Camera permission is blocked for this site. Enable it in browser settings, then reopen this page."); return; }
+              void requestPermission().then((result) => { if (result.granted) setCameraOpen(true); });
+            } else setCameraOpen(true);
+          }}><Text style={styles.secondaryText}>Take photo</Text></Pressable>
+          <Pressable disabled={selectingPhoto} style={[styles.primaryButton, styles.choiceButton, selectingPhoto && styles.disabled]} onPress={() => void choosePhoto()}>
+            {selectingPhoto ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Upload photo</Text>}
+          </Pressable>
+        </View> : null}
+        {customer && driveEmail && consent && cameraOpen ? <View style={styles.actions}>
+          <Pressable disabled={uploading} style={styles.secondaryButton} onPress={() => setCameraOpen(false)}><Text style={styles.secondaryText}>Cancel</Text></Pressable>
+          <Pressable disabled={!permission?.granted} style={[styles.primaryButton, styles.uploadButton, !permission?.granted && styles.disabled]} onPress={() => void capture()}><Text style={styles.primaryText}>Take picture</Text></Pressable>
+        </View> : null}
         {imageUri ? <View style={styles.actions}>
-          <Pressable disabled={uploading} style={styles.secondaryButton} onPress={() => { setImageUri(null); setImageBase64(null); setMessage(""); }}><Text style={styles.secondaryText}>Retake</Text></Pressable>
+          <Pressable disabled={uploading} style={styles.secondaryButton} onPress={() => { setImageUri(null); setImageBase64(null); setCameraOpen(false); setMessage(""); }}><Text style={styles.secondaryText}>Choose another</Text></Pressable>
           <Pressable disabled={uploading || !consent} style={[styles.primaryButton, styles.uploadButton]} onPress={() => void confirmUpload()}>
             {uploading ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Confirm & upload</Text>}
           </Pressable>
         </View> : null}
-        <Text style={styles.footer}>Your photo is watermarked with the verified customer name and book number before it is stored.</Text>
+        <Text style={styles.footer}>A small, readable customer name and book number watermark is added at the lower right before the photo is saved.</Text>
       </ScrollView>
     </SafeAreaView>
   );
@@ -179,5 +220,5 @@ const styles = StyleSheet.create({
   camera: { width: "100%", height: 420, borderRadius: 16, overflow: "hidden", backgroundColor: "#0D1B2A" }, preview: { width: "100%", height: 420, borderRadius: 16, backgroundColor: "#0D1B2A" },
   permissionBox: { minHeight: 180, backgroundColor: "#fff", borderRadius: 16, borderWidth: 1, borderColor: "#DCE4EB", alignItems: "center", justifyContent: "center", padding: 22, gap: 14 }, helper: { color: "#546E7A", textAlign: "center", lineHeight: 22 },
   primaryButton: { minHeight: 54, borderRadius: 13, backgroundColor: "#1565C0", alignItems: "center", justifyContent: "center", paddingHorizontal: 20 }, primaryText: { color: "#fff", fontWeight: "800", fontSize: 16 }, disabled: { opacity: 0.45 }, secondaryButton: { minHeight: 52, borderRadius: 13, borderWidth: 1, borderColor: "#1565C0", alignItems: "center", justifyContent: "center", paddingHorizontal: 20 }, secondaryText: { color: "#1565C0", fontWeight: "800", fontSize: 16 },
-  actions: { flexDirection: "row", gap: 12 }, uploadButton: { flex: 1 }, error: { color: "#B42318", backgroundColor: "#FEECEB", borderRadius: 10, padding: 12, lineHeight: 20 }, success: { color: "#1B5E20", backgroundColor: "#E8F5E9", borderRadius: 10, padding: 12 }, footer: { textAlign: "center", color: "#607D8B", fontSize: 12, lineHeight: 18, marginTop: 8 },
+  actions: { flexDirection: "row", gap: 12 }, choiceButton: { flex: 1 }, uploadButton: { flex: 1 }, error: { color: "#B42318", backgroundColor: "#FEECEB", borderRadius: 10, padding: 12, lineHeight: 20 }, success: { color: "#1B5E20", backgroundColor: "#E8F5E9", borderRadius: 10, padding: 12 }, footer: { textAlign: "center", color: "#607D8B", fontSize: 12, lineHeight: 18, marginTop: 8 },
 });
