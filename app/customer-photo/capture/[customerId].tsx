@@ -9,6 +9,29 @@ import * as ExpoLinking from "expo-linking";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { beginGoogleDriveOAuth, loadCustomerPhotoContext, loadGoogleDriveConnection, photoErrorMessage, uploadCustomerPhoto } from "../../../src/customer-photos";
 
+async function preparePhotoBase64(uri: string, base64: string | null | undefined) {
+  if (Platform.OS === "web" && typeof document !== "undefined") {
+    const image = document.createElement("img");
+    image.src = uri;
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error("This photo could not be opened. Choose a JPEG or PNG photo and try again."));
+    });
+    const scale = Math.min(1, 2000 / Math.max(image.naturalWidth, image.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Could not prepare the photo for upload. Please try again.");
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const jpeg = canvas.toDataURL("image/jpeg", 0.82);
+    if (!jpeg.startsWith("data:image/jpeg;base64,")) throw new Error("Could not prepare the photo as JPEG. Please choose another photo.");
+    return jpeg.slice("data:image/jpeg;base64,".length);
+  }
+  if (!base64) throw new Error("Could not read that photo. Choose a JPEG or PNG image and try again.");
+  return base64.replace(/^data:image\/(jpeg|jpg|png);base64,/i, "");
+}
+
 export default function CustomerPhotoCaptureScreen() {
   const params = useLocalSearchParams<{ customerId: string; bookNumber?: string; transactionId?: string; driveConnection?: string }>();
   const customerId = Array.isArray(params.customerId) ? params.customerId[0] : params.customerId;
@@ -78,8 +101,7 @@ export default function CustomerPhotoCaptureScreen() {
     try {
       if (!cameraRef.current) throw new Error("Camera is not ready. Please wait and try again.");
       const photo = await cameraRef.current.takePictureAsync({ quality: 0.5, base64: true, exif: false });
-      if (!photo.base64) throw new Error("The camera did not return an image. Please try again.");
-      setImageBase64(photo.base64.replace(/^data:image\/(jpeg|jpg|png);base64,/i, ""));
+      setImageBase64(await preparePhotoBase64(photo.uri, photo.base64));
       setImageUri(photo.uri);
       setCameraOpen(false);
     } catch (error) { setMessage(photoErrorMessage(error)); }
@@ -99,8 +121,8 @@ export default function CustomerPhotoCaptureScreen() {
       });
       if (result.canceled) return;
       const selected = result.assets[0];
-      if (!selected?.base64) throw new Error("Could not read that photo. Choose a JPEG or PNG image and try again.");
-      setImageBase64(selected.base64.replace(/^data:image\/(jpeg|jpg|png);base64,/i, ""));
+      if (!selected?.uri) throw new Error("Could not read that photo. Choose a JPEG or PNG image and try again.");
+      setImageBase64(await preparePhotoBase64(selected.uri, selected.base64));
       setImageUri(selected.uri);
       setCameraOpen(false);
     } catch (error) { setMessage(photoErrorMessage(error)); }
