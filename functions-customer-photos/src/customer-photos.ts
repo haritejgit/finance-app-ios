@@ -8,7 +8,7 @@ import { HttpsError, onCall, onRequest } from "firebase-functions/v2/https";
 
 const oauthClientId = defineSecret("GOOGLE_DRIVE_OAUTH_CLIENT_ID");
 const oauthClientSecret = defineSecret("GOOGLE_DRIVE_OAUTH_CLIENT_SECRET");
-const extraAllowedOrigins = defineString("GOOGLE_DRIVE_ALLOWED_WEB_ORIGINS", { default: "" });
+const extraAllowedOrigins = defineString("GOOGLE_DRIVE_ALLOWED_WEB_ORIGINS");
 const secretManager = new SecretManagerServiceClient();
 // Firebase Admin is initialized in the existing Functions entrypoint after imports run.
 const firestore = () => admin.firestore();

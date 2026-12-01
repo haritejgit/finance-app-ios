@@ -21,6 +21,7 @@ web-dist
 .env
 .env.*
 !.env.example
+!functions-customer-photos/.env.finance-for-ios
 .firebase
 firebase-debug.log
 firestore-debug.log
