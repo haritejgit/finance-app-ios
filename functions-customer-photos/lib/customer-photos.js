@@ -10,7 +10,7 @@ const params_1 = require("firebase-functions/params");
 const https_1 = require("firebase-functions/v2/https");
 const oauthClientId = (0, params_1.defineSecret)("GOOGLE_DRIVE_OAUTH_CLIENT_ID");
 const oauthClientSecret = (0, params_1.defineSecret)("GOOGLE_DRIVE_OAUTH_CLIENT_SECRET");
-const extraAllowedOrigins = (0, params_1.defineString)("GOOGLE_DRIVE_ALLOWED_WEB_ORIGINS", { default: "" });
+const extraAllowedOrigins = (0, params_1.defineString)("GOOGLE_DRIVE_ALLOWED_WEB_ORIGINS");
 const secretManager = new secret_manager_1.SecretManagerServiceClient();
 // Firebase Admin is initialized in the existing Functions entrypoint after imports run.
 const firestore = () => admin.firestore();
@@ -170,17 +170,15 @@ async function getCurrentDriveIntegration(uid) {
     return { email: String(snap.get("googleEmail") ?? ""), secretId: snap.get("secretId"), customersFolderId: snap.get("customersFolderId") };
 }
 async function ensureCustomersFolder(drive) {
-    const root = await drive.files.get({ fileId: "root", fields: "id" });
-    if (!root.data.id)
-        throw new https_1.HttpsError("failed-precondition", "Could not open the selected Google Drive account.");
     const existing = await drive.files.list({
-        q: `'${root.data.id}' in parents and name = 'Customers' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+        q: `name = 'Customers' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
         fields: "files(id)", pageSize: 1,
     });
     if (existing.data.files?.[0]?.id)
         return existing.data.files[0].id;
     const created = await drive.files.create({
-        requestBody: { name: "Customers", mimeType: "application/vnd.google-apps.folder", parents: [root.data.id] },
+        // Without a parent, Drive creates the folder in the account's My Drive root.
+        requestBody: { name: "Customers", mimeType: "application/vnd.google-apps.folder" },
         fields: "id",
     });
     if (!created.data.id)
@@ -298,30 +296,40 @@ exports.googleDriveOAuthCallback = (0, https_1.onRequest)({ region: REGION, serv
     }
     const uid = String(stateData.uid ?? "");
     const customerId = String(stateData.customerId ?? "");
+    let phase = "oauth_exchange";
     try {
         const client = oauthClient();
         const { tokens } = await client.getToken(request.query.code);
         if (!tokens.access_token)
             throw new Error("OAuth exchange returned no access token.");
         client.setCredentials(tokens);
+        phase = "google_account_lookup";
         const userInfo = await googleapis_1.google.oauth2({ version: "v2", auth: client }).userinfo.get();
         const email = String(userInfo.data.email ?? "").trim().toLowerCase();
         if (!email)
             throw new Error("Google did not return an account email.");
         const secretId = accountSecretId(uid, email);
+        phase = "existing_refresh_token_lookup";
         const existingSecret = tokens.refresh_token ? null : await readDriveCredentials(secretId).catch(() => null);
         const refreshToken = tokens.refresh_token ?? existingSecret?.refreshToken;
         if (!refreshToken)
             throw new Error("Google did not issue offline access for this account.");
+        phase = "drive_api_authorization";
         const { drive } = await driveClientWithToken(refreshToken);
+        phase = "customers_folder";
         const customersFolderId = await ensureCustomersFolder(drive);
+        phase = "save_drive_credentials";
         await saveDriveCredentials(secretId, { refreshToken, googleEmail: email });
+        phase = "save_connection";
         await firestore().collection("google_drive_integrations").doc(uid).set({ uid, googleEmail: email, secretId, customersFolderId, connectedAt: admin.firestore.FieldValue.serverTimestamp() });
+        phase = "write_audit";
         await firestore().collection("customer_photo_audit").add({ event: "drive_connected", uid, customerId, createdAt: admin.firestore.FieldValue.serverTimestamp() });
         response.redirect(303, addReturnResult(returnUrl, "connected"));
     }
     catch (error) {
-        console.error("Google Drive account connection failed", { uid, customerId, code: error?.code ?? "unknown" });
+        const responseData = error?.response?.data;
+        const apiReason = responseData?.error?.errors?.[0]?.reason ?? responseData?.error?.status ?? responseData?.error ?? undefined;
+        console.error("Google Drive account connection failed", { uid, customerId, phase, code: error?.code ?? "unknown", status: error?.response?.status ?? null, apiReason: typeof apiReason === "string" ? apiReason.slice(0, 120) : undefined });
         response.redirect(303, addReturnResult(returnUrl, "failed"));
     }
 });
