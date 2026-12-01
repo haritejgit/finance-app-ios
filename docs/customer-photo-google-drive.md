@@ -19,7 +19,15 @@ Photo bytes are sent from the app to Firebase Cloud Functions and then to Google
    firebase functions:secrets:set GOOGLE_DRIVE_OAUTH_CLIENT_SECRET
    ```
 
-4. Create the dedicated runtime service account `customer-photo-runtime@finance-for-ios.iam.gserviceaccount.com`. Grant it `roles/datastore.user` and `roles/logging.logWriter`. Create the two custom Secret Manager roles described in the setup guide: one with `secretmanager.secrets.create`; another with `secretmanager.versions.add` and `secretmanager.versions.access`. Assign the second role with a condition limited to `customer-drive-*` and the two OAuth client secrets. Do not grant broad project Editor, Owner, or Secret Manager Admin access. The Firebase deploy identity must also be allowed to deploy functions as this runtime account (`iam.serviceAccounts.actAs`).
+4. Create the dedicated runtime service account `customer-photo-runtime@finance-for-ios.iam.gserviceaccount.com`. Grant it `roles/datastore.user` and `roles/logging.logWriter`. Create two custom Secret Manager roles: one with only `secretmanager.secrets.create`; another with `secretmanager.versions.add` and `secretmanager.versions.access`. Assign the second role with this resource-name condition, using the project **number** (`67274569577`), because Secret Manager evaluates canonical resource names with the number:
+
+   ```text
+   resource.name.startsWith("projects/67274569577/secrets/customer-drive-") ||
+   resource.name.startsWith("projects/67274569577/secrets/GOOGLE_DRIVE_OAUTH_CLIENT_ID") ||
+   resource.name.startsWith("projects/67274569577/secrets/GOOGLE_DRIVE_OAUTH_CLIENT_SECRET")
+   ```
+
+   Do not grant broad project Editor, Owner, or Secret Manager Admin access. The Firebase deploy identity must also be allowed to deploy functions as this runtime account (`iam.serviceAccounts.actAs`).
 5. The photo functions use a separate Firebase Functions codebase so their deployment doesn't require credentials for unrelated AI functions. The project-specific config file `functions-customer-photos/.env.finance-for-ios` contains the public allowed website origin. Add any additional HTTPS origin there as a comma-separated value (scheme and hostname, no path). Built-in origins also include `https://karthikeya-finance.firebaseapp.com` and the matching `finance-for-ios` Hosting domains. Native return links use the `financemanager:` scheme.
 
 The app requests the `drive.file` scope, which lets it create and access the files it creates. On the first connection, it creates `My Drive/Customers`; each customer gets a separate folder beneath it. Google Drive's `drive.file` scope intentionally does not grant access to arbitrary existing Drive files. A pre-existing `Customers` folder that the app has never created or been granted may not be visible to the app, so in that case it creates its own app-accessible `Customers` folder.
