@@ -412,6 +412,14 @@ exports.uploadCustomerPhoto = (0, https_1.onCall)({ region: REGION, serviceAccou
     catch (error) {
         if (error instanceof https_1.HttpsError)
             throw error;
+        // Keep image contents out of logs. These fields identify whether a client
+        // sent a data URL or malformed/truncated base64 without exposing the photo.
+        console.warn("Customer photo image decode failed", {
+            byteLength: source.length,
+            dataUrlMime: imageBase64.match(/^data:image\/([^;,]+)/i)?.[1] ?? null,
+            headerHex: source.subarray(0, 8).toString("hex"),
+            decoderError: error instanceof Error ? error.message : "unknown decoder error",
+        });
         throw new https_1.HttpsError("invalid-argument", "This photo could not be decoded. Retake it or choose a JPEG, PNG, HEIC, or WebP photo.");
     }
     const uploadRef = firestore().collection("customer_photo_uploads").doc(`${uid}_${idempotencyKey}`);

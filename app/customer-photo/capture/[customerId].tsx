@@ -100,7 +100,7 @@ export default function CustomerPhotoCaptureScreen() {
     setMessage("");
     try {
       if (!cameraRef.current) throw new Error("Camera is not ready. Please wait and try again.");
-      const photo = await cameraRef.current.takePictureAsync({ quality: 0.5, base64: true, exif: false });
+      const photo = await cameraRef.current.takePictureAsync({ imageType: "jpg", quality: 0.5, base64: true, exif: false });
       setImageBase64(await preparePhotoBase64(photo.uri, photo.base64));
       setImageUri(photo.uri);
       setCameraOpen(false);
