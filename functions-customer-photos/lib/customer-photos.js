@@ -395,7 +395,9 @@ exports.uploadCustomerPhoto = (0, https_1.onCall)({ region: REGION, serviceAccou
         const principalAmount = txn.get("principalAmount");
         loanPrincipalAmount = typeof principalAmount === "number" && Number.isFinite(principalAmount) && principalAmount > 0 ? principalAmount : null;
     }
-    const data = imageBase64.replace(/^data:image\/(jpeg|jpg|png);base64,/i, "");
+    // iOS Safari and image pickers can return HEIC/AVIF/WebP data URLs. Strip
+    // their MIME header too; sharp below safely decodes and re-encodes to JPEG.
+    const data = imageBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "");
     const source = Buffer.from(data, "base64");
     if (!source.length)
         throw new https_1.HttpsError("invalid-argument", "Choose a JPEG or PNG photo up to 6 MB.");
@@ -403,11 +405,14 @@ exports.uploadCustomerPhoto = (0, https_1.onCall)({ region: REGION, serviceAccou
         throw new https_1.HttpsError("invalid-argument", "This photo is larger than 6 MB. Choose a smaller photo or retake it at a lower resolution.");
     try {
         const imageInfo = await (0, sharp_1.default)(source, { failOn: "error" }).metadata();
-        if (!imageInfo.width || !imageInfo.height || !["jpeg", "png"].includes(imageInfo.format ?? ""))
-            throw new Error("Unsupported image.");
+        if (!imageInfo.width || !imageInfo.height || !["jpeg", "png", "webp", "heif", "avif"].includes(imageInfo.format ?? "")) {
+            throw new https_1.HttpsError("invalid-argument", `This photo format (${imageInfo.format ?? "unknown"}) is not supported. Choose JPEG, PNG, HEIC, or WebP.`);
+        }
     }
-    catch {
-        throw new https_1.HttpsError("invalid-argument", "Choose a JPEG or PNG photo. Other image formats are not supported.");
+    catch (error) {
+        if (error instanceof https_1.HttpsError)
+            throw error;
+        throw new https_1.HttpsError("invalid-argument", "This photo could not be decoded. Retake it or choose a JPEG, PNG, HEIC, or WebP photo.");
     }
     const uploadRef = firestore().collection("customer_photo_uploads").doc(`${uid}_${idempotencyKey}`);
     const photoRef = firestore().collection("customer_photos").doc((0, node_crypto_1.createHash)("sha256").update(`${uid}:${idempotencyKey}`).digest("hex"));
