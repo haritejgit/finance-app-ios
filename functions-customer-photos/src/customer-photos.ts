@@ -419,13 +419,18 @@ export const uploadCustomerPhoto = onCall({ region: REGION, serviceAccount: PHOT
     throw new HttpsError("internal", "The saved photo record needs administrator review.");
   }
 
+  let uploadPhase = "watermark";
   try {
     const watermarked = await addVerifiedWatermark(source, String(customer.name ?? "Customer"), bookNumber);
+    uploadPhase = "drive_credentials";
     const { drive } = await driveClient(integration.secretId);
+    uploadPhase = "customer_folder";
     const parentId = await ensureCustomerFolder(drive, integration.customersFolderId, bookNumber, customerId, String(customer.name ?? "Customer"));
+    uploadPhase = "find_existing_drive_file";
     const priorDrive = await drive.files.list({ q: `'${parentId}' in parents and appProperties has { key='idempotencyKey' and value='${idempotencyKey}' } and trashed = false`, fields: "files(id,name)", pageSize: 1 });
     let fileId = priorDrive.data.files?.[0]?.id;
     if (!fileId) {
+      uploadPhase = "upload_to_drive";
       const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
       const name = `BOOK${cleanName(bookNumber)}_${cleanName(String(customer.name ?? "Customer"))}_${stamp}_${idempotencyKey.slice(0, 8)}.jpg`;
       const uploaded = await drive.files.create({
@@ -435,12 +440,14 @@ export const uploadCustomerPhoto = onCall({ region: REGION, serviceAccount: PHOT
       fileId = uploaded.data.id ?? undefined;
     }
     if (!fileId) throw new Error("Google Drive did not return a photo file ID.");
+    uploadPhase = "save_photo_record";
     await uploadRef.set({ googleDriveFileId: fileId, status: "drive_uploaded", updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
     const now = admin.firestore.FieldValue.serverTimestamp();
     const batch = firestore().batch();
     batch.set(photoRef, { ownerId, customerId, bookNumber, customerName: String(customer.name ?? ""), googleDriveFileId: fileId, driveSecretId: integration.secretId, transactionId, transactionType, loanPrincipalAmount, uploadedBy: uid, uploadedAt: now, mimeType: "image/jpeg", fileSize: watermarked.length, status: "complete", consentRecordedAt: now, idempotencyKey });
     batch.set(uploadRef, { status: "complete", photoId: photoRef.id, googleDriveFileId: fileId, updatedAt: now }, { merge: true });
     await batch.commit();
+    uploadPhase = "write_audit_record";
     await firestore().collection("customer_photo_audit").add({ event: "upload_success", uid, ownerId, customerId, photoId: photoRef.id, createdAt: now });
     const saved = await photoRef.get();
     return { photoId: photoRef.id, uploadedAt: saved.get("uploadedAt")?.toMillis?.() ?? Date.now() };
@@ -453,7 +460,13 @@ export const uploadCustomerPhoto = onCall({ region: REGION, serviceAccount: PHOT
     const driveReason = String((error as any)?.response?.data?.error?.errors?.[0]?.reason ?? "");
     if (driveReason.toLowerCase().includes("quota") || driveStatus === 429) throw new HttpsError("resource-exhausted", "Google Drive is temporarily over quota. Contact your administrator before retrying.");
     if (driveStatus === 403 || driveStatus === 404) throw new HttpsError("failed-precondition", "Google Drive access is unavailable. Contact your administrator.");
-    console.error("Customer photo upload failed", { uid, ownerId, customerId, code: (error as any)?.code ?? "unknown" });
+    console.error("Customer photo upload failed", {
+      phase: uploadPhase,
+      errorName: error instanceof Error ? error.name : "unknown",
+      code: String((error as any)?.code ?? "unknown"),
+      httpStatus: Number((error as any)?.response?.status ?? 0) || null,
+      apiReason: String((error as any)?.response?.data?.error?.errors?.[0]?.reason ?? "") || null,
+    });
     throw new HttpsError("unavailable", "Photo upload could not be completed. Retry when the connection is stable.");
   }
 });
