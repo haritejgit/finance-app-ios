@@ -1,5 +1,6 @@
 import * as admin from "firebase-admin";
 import { createHash, randomBytes } from "node:crypto";
+import { Readable } from "node:stream";
 import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { google } from "googleapis";
 import sharp from "sharp";
@@ -435,7 +436,7 @@ export const uploadCustomerPhoto = onCall({ region: REGION, serviceAccount: PHOT
       const name = `BOOK${cleanName(bookNumber)}_${cleanName(String(customer.name ?? "Customer"))}_${stamp}_${idempotencyKey.slice(0, 8)}.jpg`;
       const uploaded = await drive.files.create({
         requestBody: { name, mimeType: "image/jpeg", parents: [parentId], appProperties: { idempotencyKey, customerId, ownerId } },
-        media: { mimeType: "image/jpeg", body: Buffer.from(watermarked) as any }, fields: "id",
+        media: { mimeType: "image/jpeg", body: Readable.from([watermarked]) }, fields: "id",
       });
       fileId = uploaded.data.id ?? undefined;
     }

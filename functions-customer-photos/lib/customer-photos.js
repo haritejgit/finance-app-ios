@@ -39,6 +39,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.getCustomerPhoto = exports.uploadCustomerPhoto = exports.listCustomerPhotos = exports.getCustomerPhotoContext = exports.googleDriveOAuthCallback = exports.beginGoogleDriveOAuth = exports.getGoogleDriveConnection = void 0;
 const admin = __importStar(require("firebase-admin"));
 const node_crypto_1 = require("node:crypto");
+const node_stream_1 = require("node:stream");
 const secret_manager_1 = require("@google-cloud/secret-manager");
 const googleapis_1 = require("googleapis");
 const sharp_1 = __importDefault(require("sharp"));
@@ -509,7 +510,7 @@ exports.uploadCustomerPhoto = (0, https_1.onCall)({ region: REGION, serviceAccou
             const name = `BOOK${cleanName(bookNumber)}_${cleanName(String(customer.name ?? "Customer"))}_${stamp}_${idempotencyKey.slice(0, 8)}.jpg`;
             const uploaded = await drive.files.create({
                 requestBody: { name, mimeType: "image/jpeg", parents: [parentId], appProperties: { idempotencyKey, customerId, ownerId } },
-                media: { mimeType: "image/jpeg", body: Buffer.from(watermarked) }, fields: "id",
+                media: { mimeType: "image/jpeg", body: node_stream_1.Readable.from([watermarked]) }, fields: "id",
             });
             fileId = uploaded.data.id ?? undefined;
         }
