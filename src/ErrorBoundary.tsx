@@ -1,5 +1,5 @@
 import React from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { colors } from "./theme";
 
 type State = { error: Error | null };
@@ -21,7 +21,10 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
       <View style={styles.root}>
         <Text style={styles.title}>Something went wrong</Text>
         <Text style={styles.body}>The app hit an unexpected problem. You can retry without losing your saved data.</Text>
-        <Pressable style={styles.button} onPress={() => this.setState({ error: null })}>
+        <Pressable style={styles.button} onPress={() => {
+          if (Platform.OS === "web" && typeof window !== "undefined") window.location.reload();
+          else this.setState({ error: null });
+        }}>
           <Text style={styles.buttonText}>Try again</Text>
         </Pressable>
       </View>
