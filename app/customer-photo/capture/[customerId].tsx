@@ -39,6 +39,9 @@ export default function CustomerPhotoCaptureScreen() {
   const transactionId = Array.isArray(params.transactionId) ? params.transactionId[0] : params.transactionId;
   const driveConnectionResult = Array.isArray(params.driveConnection) ? params.driveConnection[0] : params.driveConnection;
   const cameraRef = useRef<CameraView>(null);
+  const previewHostRef = useRef<HTMLDivElement | null>(null);
+  const webVideoRef = useRef<HTMLVideoElement | null>(null);
+  const webStreamRef = useRef<MediaStream | null>(null);
   const [permission, requestPermission] = useCameraPermissions();
   const [customer, setCustomer] = useState<{ customerId: string; customerName: string; bookNumber: string } | null>(null);
   const [loadingCustomer, setLoadingCustomer] = useState(true);
@@ -52,6 +55,7 @@ export default function CustomerPhotoCaptureScreen() {
   const [cameraOpen, setCameraOpen] = useState(false);
   const [selectingPhoto, setSelectingPhoto] = useState(false);
   const [cameraError, setCameraError] = useState("");
+  const [webCameraReady, setWebCameraReady] = useState(false);
   const [message, setMessage] = useState("");
   const [uploading, setUploading] = useState(false);
   const [uploadKey] = useState(() => Crypto.randomUUID());
@@ -73,6 +77,55 @@ export default function CustomerPhotoCaptureScreen() {
     if (driveConnectionResult) setConnectingDrive(false);
     return () => { active = false; };
   }, [customerId, requestedBook, driveConnectionResult]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !cameraOpen || typeof navigator === "undefined") return;
+    let active = true;
+    setWebCameraReady(false);
+    setCameraError("");
+    const startPreview = async () => {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) throw new Error("Live camera preview is not available in this browser. Choose Upload photo instead.");
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 960 } },
+        });
+        if (!active) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        webStreamRef.current = stream;
+        const video = document.createElement("video");
+        video.autoplay = true;
+        video.muted = true;
+        video.playsInline = true;
+        video.setAttribute("playsinline", "true");
+        Object.assign(video.style, { width: "100%", height: "100%", objectFit: "cover", display: "block" });
+        video.srcObject = stream;
+        video.onloadedmetadata = () => {
+          if (!active) return;
+          void video.play().then(() => setWebCameraReady(true)).catch(() => setCameraError("Tap the preview or allow camera playback in Safari, then try again."));
+        };
+        previewHostRef.current?.replaceChildren(video);
+        webVideoRef.current = video;
+      } catch (error: any) {
+        if (active) setCameraError(error?.name === "NotAllowedError" ? "Camera access is blocked. Allow camera access in Safari settings, then reopen this page." : error?.message || "Could not start the live camera preview.");
+      }
+    };
+    void startPreview();
+    return () => {
+      active = false;
+      if (webVideoRef.current) {
+        webVideoRef.current.pause();
+        webVideoRef.current.srcObject = null;
+        webVideoRef.current.remove();
+        webVideoRef.current = null;
+      }
+      webStreamRef.current?.getTracks().forEach((track) => track.stop());
+      webStreamRef.current = null;
+      setWebCameraReady(false);
+    };
+  }, [cameraOpen]);
 
   const connectGoogleDrive = async () => {
     if (!customerId || connectingDrive) return;
@@ -100,6 +153,24 @@ export default function CustomerPhotoCaptureScreen() {
   const capture = async () => {
     setMessage("");
     try {
+      if (Platform.OS === "web") {
+        const video = webVideoRef.current;
+        if (!video || !video.videoWidth || !video.videoHeight) throw new Error("The live preview is still starting. Wait a moment and try again.");
+        const canvas = document.createElement("canvas");
+        const scale = Math.min(1, 2000 / Math.max(video.videoWidth, video.videoHeight));
+        canvas.width = Math.round(video.videoWidth * scale);
+        canvas.height = Math.round(video.videoHeight * scale);
+        const context = canvas.getContext("2d");
+        if (!context) throw new Error("Could not capture the preview. Please try again.");
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+        if (!dataUrl.startsWith("data:image/jpeg;base64,")) throw new Error("Could not capture the preview. Please try again.");
+        setImageBase64(dataUrl.slice("data:image/jpeg;base64,".length));
+        setImageUri(dataUrl);
+        setPhotoTakenAt(Date.now());
+        setCameraOpen(false);
+        return;
+      }
       if (!cameraRef.current) throw new Error("Camera is not ready. Please wait and try again.");
       const photo = await cameraRef.current.takePictureAsync({ imageType: "jpg", quality: 0.5, base64: true, exif: false });
       const capturedAt = Date.now();
@@ -210,7 +281,11 @@ export default function CustomerPhotoCaptureScreen() {
         </Pressable> : null}
 
         {customer && driveEmail && consent && !imageUri && cameraOpen ? (
-          permission?.granted ? <CameraView ref={cameraRef} style={styles.camera} facing="back" onMountError={onCameraError} /> : (
+          permission?.granted ? Platform.OS === "web" ? (
+            <View ref={(node: any) => { previewHostRef.current = node as HTMLDivElement | null; }} style={styles.camera}>
+              {!webCameraReady ? <View style={styles.previewLoading}><ActivityIndicator color="#fff" /><Text style={styles.previewLoadingText}>Starting camera preview…</Text></View> : null}
+            </View>
+          ) : <CameraView ref={cameraRef} style={styles.camera} facing="back" onMountError={onCameraError} /> : (
             <View style={styles.permissionBox}>
               <Text style={styles.helper}>Camera access is needed to take this photo. No other image will be substituted.</Text>
               {permission?.canAskAgain === false ? <Text style={styles.helper}>Camera permission is blocked for this site. Enable it in browser settings, then reopen this page.</Text> : null}
@@ -237,7 +312,7 @@ export default function CustomerPhotoCaptureScreen() {
         </View> : null}
         {customer && driveEmail && consent && cameraOpen ? <View style={styles.actions}>
           <Pressable disabled={uploading} style={styles.secondaryButton} onPress={() => setCameraOpen(false)}><Text style={styles.secondaryText}>Cancel</Text></Pressable>
-          <Pressable disabled={!permission?.granted} style={[styles.primaryButton, styles.uploadButton, !permission?.granted && styles.disabled]} onPress={() => void capture()}><Text style={styles.primaryText}>Take picture</Text></Pressable>
+          <Pressable disabled={!permission?.granted || (Platform.OS === "web" && !webCameraReady)} style={[styles.primaryButton, styles.uploadButton, (!permission?.granted || (Platform.OS === "web" && !webCameraReady)) && styles.disabled]} onPress={() => void capture()}><Text style={styles.primaryText}>Take picture</Text></Pressable>
         </View> : null}
         {imageUri ? <View style={styles.actions}>
           <Pressable disabled={uploading} style={styles.secondaryButton} onPress={() => { setImageUri(null); setImageBase64(null); setPhotoTakenAt(null); setCameraOpen(false); setMessage(""); }}><Text style={styles.secondaryText}>Choose another</Text></Pressable>
@@ -258,7 +333,7 @@ const styles = StyleSheet.create({
   identity: { backgroundColor: "#E3F2FD", borderRadius: 14, padding: 16, borderWidth: 1, borderColor: "#B9DAF7" }, customerName: { color: "#0D1B2A", fontSize: 20, fontWeight: "800" }, bookNumber: { color: "#1565C0", fontSize: 16, fontWeight: "700", marginTop: 4 },
   accountHeading: { color: "#0D1B2A", fontSize: 17, fontWeight: "800", textAlign: "center" }, accountBanner: { flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: "#E8F5E9", borderWidth: 1, borderColor: "#B7D9BA", borderRadius: 14, padding: 14 }, accountLabel: { color: "#3F5C45", fontSize: 12, fontWeight: "600" }, accountEmail: { color: "#1B5E20", fontSize: 15, fontWeight: "800", marginTop: 3 }, changeAccount: { color: "#1565C0", fontSize: 14, fontWeight: "800", padding: 8 },
   consentRow: { flexDirection: "row", alignItems: "flex-start", gap: 12, backgroundColor: "#fff", borderRadius: 14, padding: 15, borderWidth: 1, borderColor: "#DCE4EB" }, checkbox: { width: 24, height: 24, borderRadius: 6, borderWidth: 2, borderColor: "#607D8B", alignItems: "center", justifyContent: "center" }, checkboxChecked: { borderColor: "#1565C0", backgroundColor: "#1565C0" }, check: { color: "#fff", fontWeight: "900" }, consentText: { flex: 1, color: "#263746", lineHeight: 21, fontSize: 14 },
-  camera: { width: "100%", height: 420, borderRadius: 16, overflow: "hidden", backgroundColor: "#0D1B2A" }, preview: { width: "100%", height: 420, borderRadius: 16, backgroundColor: "#0D1B2A" },
+  camera: { width: "100%", height: 420, borderRadius: 16, overflow: "hidden", backgroundColor: "#0D1B2A" }, preview: { width: "100%", height: 420, borderRadius: 16, backgroundColor: "#0D1B2A" }, previewLoading: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center", gap: 10, backgroundColor: "#0D1B2A" }, previewLoadingText: { color: "#fff", fontSize: 14, fontWeight: "700" },
   permissionBox: { minHeight: 180, backgroundColor: "#fff", borderRadius: 16, borderWidth: 1, borderColor: "#DCE4EB", alignItems: "center", justifyContent: "center", padding: 22, gap: 14 }, helper: { color: "#546E7A", textAlign: "center", lineHeight: 22 },
   primaryButton: { minHeight: 54, borderRadius: 13, backgroundColor: "#1565C0", alignItems: "center", justifyContent: "center", paddingHorizontal: 20 }, primaryText: { color: "#fff", fontWeight: "800", fontSize: 16 }, disabled: { opacity: 0.45 }, secondaryButton: { minHeight: 52, borderRadius: 13, borderWidth: 1, borderColor: "#1565C0", alignItems: "center", justifyContent: "center", paddingHorizontal: 20 }, secondaryText: { color: "#1565C0", fontWeight: "800", fontSize: 16 },
   actions: { flexDirection: "row", gap: 12 }, choiceButton: { flex: 1 }, uploadButton: { flex: 1 }, error: { color: "#B42318", backgroundColor: "#FEECEB", borderRadius: 10, padding: 12, lineHeight: 20 }, success: { color: "#1B5E20", backgroundColor: "#E8F5E9", borderRadius: 10, padding: 12 }, footer: { textAlign: "center", color: "#607D8B", fontSize: 12, lineHeight: 18, marginTop: 8 },
