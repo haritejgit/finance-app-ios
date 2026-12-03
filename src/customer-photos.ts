@@ -50,6 +50,7 @@ export async function uploadCustomerPhoto(input: {
   transactionId?: string;
   idempotencyKey: string;
   imageBase64: string;
+  capturedAt: number;
   consent: boolean;
 }) {
   requireSession();

@@ -23,7 +23,7 @@
       "icon": "./app/src/main/ic_launcher-playstore.png",
       "infoPlist": {
         "NSCameraUsageDescription": "Camera is used to scan Aadhaar cards",
-        "NSPhotoLibraryUsageDescription": "We use photo access only when you choose an Aadhaar image manually.",
+        "NSPhotoLibraryUsageDescription": "We use photo access when you choose a customer or Aadhaar photo to add to their record.",
         "NSFaceIDUsageDescription": "Face ID can be used by the device to protect app access when enabled.",
         "NSLocationWhenInUseUsageDescription": "We use your location to tag customer home addresses.",
         "ITSAppUsesNonExemptEncryption": false
@@ -54,6 +54,7 @@
     "plugins": [
       "expo-router",
       "expo-camera",
+      "expo-image-picker",
       "expo-splash-screen",
       "@react-native-community/datetimepicker",
       [

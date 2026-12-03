@@ -48,6 +48,7 @@ export default function CustomerPhotoCaptureScreen() {
   const [consent, setConsent] = useState(false);
   const [imageBase64, setImageBase64] = useState<string | null>(null);
   const [imageUri, setImageUri] = useState<string | null>(null);
+  const [photoTakenAt, setPhotoTakenAt] = useState<number | null>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [selectingPhoto, setSelectingPhoto] = useState(false);
   const [cameraError, setCameraError] = useState("");
@@ -101,8 +102,10 @@ export default function CustomerPhotoCaptureScreen() {
     try {
       if (!cameraRef.current) throw new Error("Camera is not ready. Please wait and try again.");
       const photo = await cameraRef.current.takePictureAsync({ imageType: "jpg", quality: 0.5, base64: true, exif: false });
+      const capturedAt = Date.now();
       setImageBase64(await preparePhotoBase64(photo.uri, photo.base64));
       setImageUri(photo.uri);
+      setPhotoTakenAt(capturedAt);
       setCameraOpen(false);
     } catch (error) { setMessage(photoErrorMessage(error)); }
   };
@@ -117,20 +120,35 @@ export default function CustomerPhotoCaptureScreen() {
         allowsEditing: false,
         quality: 0.4,
         base64: true,
-        exif: false,
+        exif: true,
       });
       if (result.canceled) return;
       const selected = result.assets[0];
       if (!selected?.uri) throw new Error("Could not read that photo. Choose a JPEG or PNG image and try again.");
+      const exif = selected.exif as Record<string, unknown> | null | undefined;
+      const rawDate = exif?.DateTimeOriginal ?? exif?.DateTimeDigitized ?? exif?.DateTime;
+      let timestamp: number | null = null;
+      if (typeof rawDate === "string") {
+        const match = rawDate.match(/^(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+        if (match) {
+          const [, year, month, day, hour, minute, second] = match;
+          const offset = typeof exif?.OffsetTimeOriginal === "string" ? exif.OffsetTimeOriginal : null;
+          const isoDate = `${year}-${month}-${day}T${hour}:${minute}:${second}${offset ?? ""}`;
+          const date = offset ? new Date(isoDate) : new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
+          if (!Number.isNaN(date.getTime())) timestamp = date.getTime();
+        }
+      }
+      setPhotoTakenAt(timestamp ?? Date.now());
       setImageBase64(await preparePhotoBase64(selected.uri, selected.base64));
       setImageUri(selected.uri);
+      if (timestamp === null) setMessage("This photo has no capture date in its image details. The selection time will be used on the watermark.");
       setCameraOpen(false);
     } catch (error) { setMessage(photoErrorMessage(error)); }
     finally { setSelectingPhoto(false); }
   };
 
   const confirmUpload = async () => {
-    if (!customer || !imageBase64 || !consent || uploading) return;
+    if (!customer || !imageBase64 || !consent || !photoTakenAt || uploading) return;
     setUploading(true);
     setMessage("");
     try {
@@ -140,6 +158,7 @@ export default function CustomerPhotoCaptureScreen() {
         transactionId: transactionId || undefined,
         idempotencyKey: uploadKey,
         imageBase64,
+        capturedAt: photoTakenAt,
         consent,
       });
       setMessage("Photo saved securely for this customer.");
@@ -221,12 +240,12 @@ export default function CustomerPhotoCaptureScreen() {
           <Pressable disabled={!permission?.granted} style={[styles.primaryButton, styles.uploadButton, !permission?.granted && styles.disabled]} onPress={() => void capture()}><Text style={styles.primaryText}>Take picture</Text></Pressable>
         </View> : null}
         {imageUri ? <View style={styles.actions}>
-          <Pressable disabled={uploading} style={styles.secondaryButton} onPress={() => { setImageUri(null); setImageBase64(null); setCameraOpen(false); setMessage(""); }}><Text style={styles.secondaryText}>Choose another</Text></Pressable>
+          <Pressable disabled={uploading} style={styles.secondaryButton} onPress={() => { setImageUri(null); setImageBase64(null); setPhotoTakenAt(null); setCameraOpen(false); setMessage(""); }}><Text style={styles.secondaryText}>Choose another</Text></Pressable>
           <Pressable disabled={uploading || !consent} style={[styles.primaryButton, styles.uploadButton]} onPress={() => void confirmUpload()}>
             {uploading ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Confirm & upload</Text>}
           </Pressable>
         </View> : null}
-        <Text style={styles.footer}>A small, readable customer name and book number watermark is added at the lower right before the photo is saved.</Text>
+        <Text style={styles.footer}>Your photo is watermarked with the verified customer name, book number, and capture date and time before it is stored. Uploaded photos use the date in their image details when available.</Text>
       </ScrollView>
     </SafeAreaView>
   );

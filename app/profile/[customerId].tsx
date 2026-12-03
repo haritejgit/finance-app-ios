@@ -708,7 +708,7 @@ export default function ProfileScreen() {
       setPayments([]);
       setNestedTransactions([]);
     } finally {
-      if (loadRequestRef.current === requestId && showLoading) {
+      if (loadRequestRef.current === requestId) {
         setIsLoading(false);
       }
     }
@@ -748,7 +748,7 @@ export default function ProfileScreen() {
   useFocusEffect(useCallback(() => {
     // Wait for Firebase Auth to resolve before fetching
     if (authLoading) return;
-    reload({ forceRefresh: false });
+    reload({ forceRefresh: false, showLoading: false });
   }, [authLoading, reload]));
 
   const openRenewalWorkflow = useCallback(() => {
@@ -1626,7 +1626,10 @@ export default function ProfileScreen() {
                   <Text style={styles.profileAvatarText}>{customerInitials}</Text>
                 </View>
                 <View style={styles.profileTitleBlock}>
-                  <Text style={styles.headerName} numberOfLines={2}>{customerDisplayName}</Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+                    <Text style={styles.headerName} numberOfLines={2}>{customerDisplayName}</Text>
+                    {customerPhotos.length > 0 ? <Icon name="checkmark-circle" size={17} color="#69D391" /> : null}
+                  </View>
                   <Text style={styles.headerMeta} numberOfLines={1}>
                     Book no. {String(customer.numericalId).padStart(2, "0")}
                     {customer.coName ? ` | ${customer.coName}` : ""}

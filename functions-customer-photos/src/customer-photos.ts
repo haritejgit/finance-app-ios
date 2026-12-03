@@ -196,7 +196,7 @@ async function ensureCustomerFolder(drive: ReturnType<typeof google.drive>, pare
   return created.data.id;
 }
 
-async function addVerifiedWatermark(input: Buffer, customerName: string, bookNumber: string): Promise<Buffer> {
+async function addVerifiedWatermark(input: Buffer, customerName: string, bookNumber: string, capturedAt: number): Promise<Buffer> {
   const metadata = await sharp(input, { failOn: "error" }).metadata();
   if (!metadata.width || !metadata.height || metadata.width < 320 || metadata.height < 240) throw new HttpsError("invalid-argument", "The captured image is too small. Retake the photo with the camera.");
   const image = await sharp(input).rotate().resize({ width: Math.min(metadata.width, 2000), withoutEnlargement: true }).jpeg({ quality: 88, mozjpeg: true }).toBuffer();
@@ -225,7 +225,8 @@ async function addVerifiedWatermark(input: Buffer, customerName: string, bookNum
     return result.length ? result : [""];
   };
   const nameLines = wrap(customerName, maxChars);
-  const textLines = [...nameLines, `Book No. ${bookNumber}`];
+  const captureDate = new Date(capturedAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "medium", hour12: true });
+  const textLines = [...nameLines, `Book No. ${bookNumber}`, `Captured: ${captureDate}`];
   const lineSpacing = Math.round(fontSize * 1.3);
   const badgeHeight = lineSpacing * textLines.length + pad * 2;
   const margin = Math.max(10, Math.round(w * 0.012));
@@ -348,6 +349,10 @@ export const uploadCustomerPhoto = onCall({ region: REGION, serviceAccount: PHOT
   const idempotencyKey = requiredString(request.data?.idempotencyKey, "upload reference", 80);
   if (!/^[A-Za-z0-9_-]{16,80}$/.test(idempotencyKey)) throw new HttpsError("invalid-argument", "Invalid upload reference.");
   const imageBase64 = requiredString(request.data?.imageBase64, "captured image", MAX_IMAGE_BYTES * 1.4);
+  const requestedCaptureAt = Number(request.data?.capturedAt);
+  const capturedAt = Number.isSafeInteger(requestedCaptureAt) && requestedCaptureAt >= Date.UTC(2000, 0, 1) && requestedCaptureAt <= Date.now() + 5 * 60_000
+    ? requestedCaptureAt
+    : Date.now();
   if (request.data?.consent !== true) throw new HttpsError("failed-precondition", "Customer consent is required before upload.");
   const { customer, ownerId } = await getAuthorizedCustomer(uid, customerId);
   const bookNumber = String(customer.numericalId ?? "");
@@ -422,7 +427,7 @@ export const uploadCustomerPhoto = onCall({ region: REGION, serviceAccount: PHOT
 
   let uploadPhase = "watermark";
   try {
-    const watermarked = await addVerifiedWatermark(source, String(customer.name ?? "Customer"), bookNumber);
+    const watermarked = await addVerifiedWatermark(source, String(customer.name ?? "Customer"), bookNumber, capturedAt);
     uploadPhase = "drive_credentials";
     const { drive } = await driveClient(integration.secretId);
     uploadPhase = "customer_folder";
@@ -445,7 +450,7 @@ export const uploadCustomerPhoto = onCall({ region: REGION, serviceAccount: PHOT
     await uploadRef.set({ googleDriveFileId: fileId, status: "drive_uploaded", updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
     const now = admin.firestore.FieldValue.serverTimestamp();
     const batch = firestore().batch();
-    batch.set(photoRef, { ownerId, customerId, bookNumber, customerName: String(customer.name ?? ""), googleDriveFileId: fileId, driveSecretId: integration.secretId, transactionId, transactionType, loanPrincipalAmount, uploadedBy: uid, uploadedAt: now, mimeType: "image/jpeg", fileSize: watermarked.length, status: "complete", consentRecordedAt: now, idempotencyKey });
+    batch.set(photoRef, { ownerId, customerId, bookNumber, customerName: String(customer.name ?? ""), googleDriveFileId: fileId, driveSecretId: integration.secretId, transactionId, transactionType, loanPrincipalAmount, uploadedBy: uid, capturedAt: admin.firestore.Timestamp.fromMillis(capturedAt), uploadedAt: now, mimeType: "image/jpeg", fileSize: watermarked.length, status: "complete", consentRecordedAt: now, idempotencyKey });
     batch.set(uploadRef, { status: "complete", photoId: photoRef.id, googleDriveFileId: fileId, updatedAt: now }, { merge: true });
     await batch.commit();
     uploadPhase = "write_audit_record";

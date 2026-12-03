@@ -131,10 +131,13 @@ export function CustomerPhoneVerification({ phone, onDecisionChange, colors, loa
         auth = getAuth(app);
       }
       host = document.createElement("div");
-      host.setAttribute("aria-hidden", "true");
+      host.setAttribute("aria-label", "Phone verification challenge");
       host.style.position = "fixed";
-      host.style.left = "-10000px";
-      host.style.top = "0";
+      host.style.right = "8px";
+      host.style.bottom = "8px";
+      host.style.width = "1px";
+      host.style.height = "1px";
+      host.style.overflow = "hidden";
       document.body.appendChild(host);
       verifier = new RecaptchaVerifier(auth, host, { size: "invisible" });
       const confirmation = await signInWithPhoneNumber(auth, target, verifier);
