@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { CameraView, useCameraPermissions, type CameraMountError } from "expo-camera";
 import * as ImagePicker from "expo-image-picker";
+import * as ImageManipulator from "expo-image-manipulator";
 import { Image } from "expo-image";
 import CustomerCameraPreview, { type CustomerCameraPreviewHandle } from "../../../src/components/CustomerCameraPreview";
 import * as Crypto from "expo-crypto";
@@ -10,7 +11,7 @@ import * as ExpoLinking from "expo-linking";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { beginGoogleDriveOAuth, loadCustomerPhotoContext, loadGoogleDriveConnection, photoErrorMessage, uploadCustomerPhoto } from "../../../src/customer-photos";
 
-async function preparePhotoBase64(uri: string, base64: string | null | undefined) {
+async function preparePhotoBase64(uri: string, base64: string | null | undefined, width?: number, height?: number) {
   if (Platform.OS === "web" && typeof document !== "undefined") {
     const image = document.createElement("img");
     image.src = uri;
@@ -29,8 +30,19 @@ async function preparePhotoBase64(uri: string, base64: string | null | undefined
     if (!jpeg.startsWith("data:image/jpeg;base64,")) throw new Error("Could not prepare the photo as JPEG. Please choose another photo.");
     return jpeg.slice("data:image/jpeg;base64,".length);
   }
-  if (!base64) throw new Error("Could not read that photo. Choose a JPEG or PNG image and try again.");
-  return base64.replace(/^data:image\/(jpeg|jpg|png);base64,/i, "");
+  // iOS photo library assets are often HEIC. Convert the local asset URI so
+  // every native upload uses a JPEG regardless of the source image format.
+  const maxDimension = Math.max(width ?? 0, height ?? 0);
+  const resizeAction = maxDimension > 2200
+    ? [{ resize: width && height && height > width ? { height: 2200 } : { width: 2200 } }]
+    : [];
+  const converted = await ImageManipulator.manipulateAsync(
+    uri,
+    resizeAction,
+    { compress: 0.78, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+  );
+  if (!converted.base64) throw new Error("Could not prepare this photo. Please take it again or choose another photo.");
+  return converted.base64;
 }
 
 export default function CustomerPhotoCaptureScreen() {
@@ -115,7 +127,7 @@ export default function CustomerPhotoCaptureScreen() {
       if (!cameraRef.current) throw new Error("Camera is not ready. Please wait and try again.");
       const photo = await cameraRef.current.takePictureAsync({ imageType: "jpg", quality: 0.5, base64: true, exif: false });
       const capturedAt = Date.now();
-      setImageBase64(await preparePhotoBase64(photo.uri, photo.base64));
+      setImageBase64(await preparePhotoBase64(photo.uri, photo.base64, photo.width, photo.height));
       setImageUri(photo.uri);
       setPhotoTakenAt(capturedAt);
       setCameraOpen(false);
@@ -151,7 +163,7 @@ export default function CustomerPhotoCaptureScreen() {
         }
       }
       setPhotoTakenAt(timestamp ?? Date.now());
-      setImageBase64(await preparePhotoBase64(selected.uri, selected.base64));
+      setImageBase64(await preparePhotoBase64(selected.uri, selected.base64, selected.width, selected.height));
       setImageUri(selected.uri);
       if (timestamp === null) setMessage("This photo has no capture date in its image details. The selection time will be used on the watermark.");
       setCameraOpen(false);
