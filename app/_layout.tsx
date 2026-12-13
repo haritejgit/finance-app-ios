@@ -38,7 +38,7 @@ function RootLayoutContent() {
       try {
         if (sessionStorage.getItem("sw_cleaned_v1")) return;
       } catch {}
-      navigator.serviceWorker.getRegistrations().then((registrations) => {
+      void navigator.serviceWorker.getRegistrations().then((registrations) => {
         if (!registrations || registrations.length === 0) return;
         let unregisteredCount = 0;
         Promise.all(
@@ -53,15 +53,16 @@ function RootLayoutContent() {
               sessionStorage.setItem("sw_cleaned_v1", "true");
             } catch {}
             if (typeof caches !== "undefined") {
-              caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))).then(() => {
-                window.location.reload();
-              });
+              void caches.keys()
+                .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+                .catch((error) => console.warn("Could not clear stale web caches:", error))
+                .finally(() => window.location.reload());
             } else {
               window.location.reload();
             }
           }
-        });
-      });
+        }).catch((error) => console.warn("Could not unregister stale service workers:", error));
+      }).catch((error) => console.warn("Could not inspect service workers:", error));
     }
   }, []);
 
