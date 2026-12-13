@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Linking, Platform, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { deleteApp, initializeApp } from "firebase/app";
 import { getAuth, inMemoryPersistence, initializeAuth, RecaptchaVerifier, signInWithPhoneNumber, signOut, type ConfirmationResult, type Auth } from "firebase/auth";
 import { firebaseConfig } from "../firebase-config";
@@ -51,10 +51,7 @@ export function CustomerPhoneVerification({ phone, onDecisionChange, colors, loa
   const callbackRef = useRef(onDecisionChange);
   callbackRef.current = onDecisionChange;
 
-  const parsedAmount = typeof loanAmount === "number" ? loanAmount : parseFloat(String(loanAmount || "").replace(/,/g, ""));
-  const hasValidAmount = Number.isFinite(parsedAmount) && parsedAmount > 0;
-
-  const { promptText, shareMessage } = formatLoanOtpMessage({
+  const { promptText } = formatLoanOtpMessage({
     loanAmount,
     customerName,
     purpose,
@@ -200,48 +197,8 @@ export function CustomerPhoneVerification({ phone, onDecisionChange, colors, loa
     }
   };
 
-  const shareViaWhatsApp = () => {
-    if (!normalizedPhone || normalizedPhone.length !== 10) return;
-    const url = `https://wa.me/91${normalizedPhone}?text=${encodeURIComponent(shareMessage)}`;
-    Linking.openURL(url).catch(() => undefined);
-  };
-
   return (
     <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
-      <View style={styles.headingRow}>
-        <View style={[styles.iconBadge, { backgroundColor: colors.primarySoft }]}>
-          <Icon name="shield-checkmark-outline" size={18} color={colors.primary} />
-        </View>
-        <View style={styles.headingCopy}>
-          <Text style={[styles.title, { color: colors.text }]}>Customer Confirmation OTP</Text>
-          <Text style={[styles.subtitle, { color: colors.textMuted }]}>
-            Verify customer consent for loan approval
-          </Text>
-        </View>
-        <View style={[styles.optionalBadge, { backgroundColor: colors.warningSoft }]}>
-          <Text style={[styles.optionalText, { color: colors.text }]}>OPTIONAL</Text>
-        </View>
-      </View>
-
-      {!hasValidAmount ? (
-        <View style={[styles.warningBanner, { backgroundColor: colors.warningSoft }]}>
-          <Icon name="alert-circle-outline" size={16} color="#B45309" />
-          <Text style={[styles.warningBannerText, { color: colors.text }]}>
-            Please enter the loan amount above so it is included in the verification notice.
-          </Text>
-        </View>
-      ) : null}
-
-      <View style={[styles.noticeCard, { backgroundColor: colors.surfaceTint, borderColor: colors.border }]}>
-        <View style={styles.noticeHeader}>
-          <Icon name="chatbubble-ellipses-outline" size={14} color={colors.primary} />
-          <Text style={[styles.noticeTitle, { color: colors.text }]}>Confirmation Notice</Text>
-        </View>
-        <Text style={[styles.noticeQuote, { color: colors.textSecondary }]}>
-          "{promptText}"
-        </Text>
-      </View>
-
       {status === "verified" ? (
         <View style={[styles.statusBox, { backgroundColor: colors.successSoft }]}>
           <Icon name="checkmark-circle" size={18} color="#16804a" />
@@ -317,16 +274,6 @@ export function CustomerPhoneVerification({ phone, onDecisionChange, colors, loa
               </Pressable>
             )}
 
-            {e164(normalizedPhone) ? (
-              <Pressable
-                onPress={shareViaWhatsApp}
-                style={[styles.button, styles.whatsAppButton]}
-              >
-                <Icon name="logo-whatsapp" size={16} color="#ffffff" />
-                <Text style={[styles.buttonText, { color: "#ffffff" }]}>WhatsApp</Text>
-              </Pressable>
-            ) : null}
-
             <Pressable
               disabled={busy}
               onPress={() => choose("skipped")}
@@ -373,49 +320,6 @@ const styles = StyleSheet.create({
     shadowRadius: 7,
     elevation: 1,
   },
-  headingRow: { flexDirection: "row", alignItems: "center", gap: 10 },
-  iconBadge: { width: 36, height: 36, borderRadius: 11, alignItems: "center", justifyContent: "center" },
-  headingCopy: { flex: 1, minWidth: 0, gap: 2 },
-  title: { fontSize: 14, fontWeight: "800" },
-  subtitle: { fontSize: 11, fontWeight: "500" },
-  optionalBadge: { borderRadius: 999, paddingHorizontal: 8, paddingVertical: 5 },
-  optionalText: { fontSize: 9, fontWeight: "900", letterSpacing: 0.5 },
-  warningBanner: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-  },
-  warningBannerText: {
-    fontSize: 11,
-    fontWeight: "600",
-    flex: 1,
-  },
-  noticeCard: {
-    borderWidth: 1,
-    borderRadius: 10,
-    padding: 10,
-    gap: 4,
-  },
-  noticeHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  noticeTitle: {
-    fontSize: 11,
-    fontWeight: "700",
-    textTransform: "uppercase",
-    letterSpacing: 0.4,
-  },
-  noticeQuote: {
-    fontSize: 13,
-    fontWeight: "600",
-    lineHeight: 18,
-    fontStyle: "italic",
-  },
   row: { flexDirection: "row", gap: 8, alignItems: "center" },
   input: {
     flex: 1,
@@ -439,10 +343,6 @@ const styles = StyleSheet.create({
   },
   sendButton: { flex: 2, minWidth: 110 },
   resendButton: { borderWidth: 1, paddingHorizontal: 10 },
-  whatsAppButton: {
-    backgroundColor: "#25D366",
-    paddingHorizontal: 12,
-  },
   verifyButton: { minWidth: 105 },
   buttonText: { fontSize: 13, fontWeight: "800" },
   secondaryButtonText: { fontSize: 12, fontWeight: "700" },
