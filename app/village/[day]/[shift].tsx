@@ -1,6 +1,6 @@
 import { LinearGradient } from "expo-linear-gradient";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import { Alert, Dimensions, FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { useAuth } from "../../../src/auth-context";
 import { AnimatedListItem } from "../../../src/components/AnimatedListItem";
@@ -60,6 +60,7 @@ export default function VillageListScreen() {
   const [moveDateError, setMoveDateError] = useState("");
   const [moveSaving, setMoveSaving] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [renameModalVisible, setRenameModalVisible] = useState(false);
   const [villageToRename, setVillageToRename] = useState<Village | null>(null);
   const [renameInput, setRenameInput] = useState("");
@@ -72,19 +73,15 @@ export default function VillageListScreen() {
     }
     try {
       setLoading(true);
+      setLoadError(false);
       setVillages(await getVillages(effectiveOwnerId, options?.fresh ? false : true));
     } catch (error) {
       console.error("Failed to load villages:", error);
+      setLoadError(true);
     } finally {
       setLoading(false);
     }
   }, [user, effectiveOwnerId]);
-
-  // Load and reload on dependency changes
-  useEffect(() => {
-    if (authLoading || !user || !effectiveOwnerId) return;
-    reload({ fresh: true });
-  }, [authLoading, user, effectiveOwnerId, reload]);
 
   useFocusEffect(useCallback(() => {
     // Wait for Firebase Auth to resolve before fetching
@@ -223,6 +220,15 @@ export default function VillageListScreen() {
           {loading ? (
             <View style={styles.loadingContainer}>
               <Text style={[styles.loadingText, { color: colors.text }]}>{t("loading")}</Text>
+            </View>
+          ) : loadError ? (
+            <View style={styles.loadingContainer}>
+              <Text style={[styles.loadErrorText, { color: colors.text }]}>
+                Villages could not be loaded. Check your internet connection and try again.
+              </Text>
+              <Pressable onPress={() => reload({ fresh: true })} accessibilityRole="button">
+                <Text style={[styles.retryText, { color: colors.primary }]}>Try again</Text>
+              </Pressable>
             </View>
           ) : (
             <>
@@ -543,6 +549,8 @@ const styles = StyleSheet.create({
   emptySubtitle: { color: "#4B5A6D", fontSize: 14 },
   loadingContainer: { flex: 1, justifyContent: "center", alignItems: "center", paddingVertical: 60 },
   loadingText: { fontSize: 16, fontWeight: "600" },
+  loadErrorText: { fontSize: 16, fontWeight: "600", textAlign: "center", marginBottom: 18, paddingHorizontal: 12 },
+  retryText: { fontSize: 15, fontWeight: "700", padding: 10 },
   modalOverlay: { 
     flex: 1, 
     backgroundColor: 'rgba(0,0,0,0.5)', 

@@ -8,6 +8,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getDocsFromCache,
   getDocsFromServer,
   limit,
   onSnapshot,
@@ -166,10 +167,34 @@ export async function getVillages(userId: string, useCache = true) {
     if (cached) return cached;
   }
   const q = query(coll.villages, where("userId", "==", userId));
-  const snap = await getDocs(q);
-  const villages = snap.docs.map((d) => ({ ...(d.data() as Village), id: d.id }));
-  setCache(cacheKey, villages);
-  return villages;
+  // Read IndexedDB first so a temporary mobile connection problem does not
+  // leave the village screen waiting for Firestore's much longer retry window.
+  let localVillages: Village[] | null = null;
+  try {
+    const localSnap = await getDocsFromCache(q);
+    localVillages = localSnap.docs.map((d) => ({ ...(d.data() as Village), id: d.id }));
+    setCache(cacheKey, localVillages);
+  } catch {
+    // A first visit may not have any matching documents in the local cache.
+  }
+
+  try {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const snap = await Promise.race([
+      getDocsFromServer(q),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("Village refresh timed out")), 10000);
+      }),
+    ]).finally(() => {
+      if (timeout) clearTimeout(timeout);
+    });
+    const villages = snap.docs.map((d) => ({ ...(d.data() as Village), id: d.id }));
+    setCache(cacheKey, villages);
+    return villages;
+  } catch (error) {
+    if (localVillages) return localVillages;
+    throw error;
+  }
 }
 
 export async function getVillageById(villageId: string) {
