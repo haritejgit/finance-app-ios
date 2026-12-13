@@ -1,6 +1,6 @@
 import { LinearGradient } from "expo-linear-gradient";
 import { router } from "expo-router";
-import { collection, limit, onSnapshot, query, where } from "firebase/firestore";
+import { collection, onSnapshot, query, where } from "firebase/firestore";
 import React, { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Dimensions, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
@@ -12,20 +12,25 @@ import Icon from "../src/Icon";
 import { getGradient, shadows } from "../src/theme";
 import { useTheme } from "../src/theme-context";
 import { Customer, Loan, Payment } from "../src/types";
+import { reportAppError } from "../src/error-logging";
+import { money as safeMoney } from "../src/business-logic";
 
 const weekMs = 7 * 24 * 60 * 60 * 1000;
 
 function toMillis(value: any) {
-  if (typeof value === "number") return value;
-  if (typeof value === "string" && /^\d+$/.test(value)) return Number(value);
-  if (value instanceof Date) return value.getTime();
-  if (typeof value?.toMillis === "function") return value.toMillis();
-  if (typeof value?.seconds === "number") return value.seconds * 1000;
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+  if (typeof value === "string" && /^\d+$/.test(value)) return safeMoney(value);
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : 0;
+  if (typeof value?.toMillis === "function") {
+    const timestamp = value.toMillis();
+    return Number.isFinite(timestamp) ? timestamp : 0;
+  }
+  if (typeof value?.seconds === "number") return Number.isFinite(value.seconds) ? value.seconds * 1000 : 0;
   return 0;
 }
 
 function money(value: number) {
-  return `Rs.${Math.round(value || 0).toLocaleString("en-IN")}`;
+  return `Rs.${Math.round(safeMoney(value)).toLocaleString("en-IN")}`;
 }
 
 function startOfWeek() {
@@ -51,26 +56,48 @@ export default function InsightsScreen() {
   const [loans, setLoans] = useState<Loan[]>([]);
   const [payments, setPayments] = useState<Payment[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [subscriptionVersion, setSubscriptionVersion] = useState(0);
   const [forecastText, setForecastText] = useState("");
   const [forecastLoading, setForecastLoading] = useState(false);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      setLoading(false);
+      return undefined;
+    }
     setLoading(true);
+    setLoadError(false);
+    let failed = false;
+    const handleSnapshotError = (error: Error, collectionName: string) => {
+      failed = true;
+      reportAppError(error, `insights-${collectionName}`);
+      setLoadError(true);
+      setLoading(false);
+    };
     const customerUnsub = onSnapshot(
-      query(collection(db, "customers"), where("userId", "==", user.uid), limit(1500)),
+      query(collection(db, "customers"), where("userId", "==", user.uid)),
       (snap) => {
         setCustomers(snap.docs.map((docSnap) => docSnap.data() as Customer).filter((customer) => customer.isActive !== false));
         setLoading(false);
-      }
+      },
+      (error) => handleSnapshotError(error, "customers")
     );
     const loanUnsub = onSnapshot(
-      query(collection(db, "loans"), where("userId", "==", user.uid), limit(1500)),
-      (snap) => setLoans(snap.docs.map((docSnap) => docSnap.data() as Loan))
+      query(collection(db, "loans"), where("userId", "==", user.uid)),
+      (snap) => {
+        setLoans(snap.docs.map((docSnap) => docSnap.data() as Loan));
+        if (!failed) setLoading(false);
+      },
+      (error) => handleSnapshotError(error, "loans")
     );
     const paymentUnsub = onSnapshot(
-      query(collection(db, "payments"), where("userId", "==", user.uid), limit(1500)),
-      (snap) => setPayments(snap.docs.map((docSnap) => docSnap.data() as Payment))
+      query(collection(db, "payments"), where("userId", "==", user.uid)),
+      (snap) => {
+        setPayments(snap.docs.map((docSnap) => docSnap.data() as Payment));
+        if (!failed) setLoading(false);
+      },
+      (error) => handleSnapshotError(error, "payments")
     );
 
     return () => {
@@ -78,7 +105,7 @@ export default function InsightsScreen() {
       loanUnsub();
       paymentUnsub();
     };
-  }, [user]);
+  }, [user?.uid, subscriptionVersion]);
 
   const insight = useMemo(() => {
     const now = Date.now();
@@ -103,7 +130,7 @@ export default function InsightsScreen() {
     });
 
     const averageLoan = activeLoans.length
-      ? activeLoans.reduce((sum, loan) => sum + Number(loan.principalAmount || 0), 0) / activeLoans.length
+      ? activeLoans.reduce((sum, loan) => sum + safeMoney(loan.principalAmount), 0) / activeLoans.length
       : 0;
 
     const regularPayments = payments.filter((payment) => payment.paymentType !== "DUE");
@@ -112,8 +139,8 @@ export default function InsightsScreen() {
         const ts = toMillis(payment.paymentDate);
         return ts >= weekStart && ts < weekEnd;
       })
-      .reduce((sum, payment) => sum + Number(payment.amountPaid || 0), 0);
-    const expectedThisWeek = activeLoans.reduce((sum, loan) => sum + Math.max(1, Math.round(Number(loan.principalAmount || 0) / 10)), 0);
+      .reduce((sum, payment) => sum + safeMoney(payment.amountPaid), 0);
+    const expectedThisWeek = activeLoans.reduce((sum, loan) => sum + Math.max(1, Math.round(safeMoney(loan.principalAmount) / 10)), 0);
 
     const collectionDays = new Set<number>();
     regularPayments.forEach((payment) => {
@@ -142,7 +169,7 @@ export default function InsightsScreen() {
         const daysOverdue = lastRegular ? Math.max(0, Math.floor((now - lastRegular) / 86400000) - 7) : 14;
         const consistencyRisk = Math.min(35, missedPayments * 10);
         const overdueRisk = Math.min(45, daysOverdue * 3);
-        const amountRisk = averageLoan ? Math.min(20, Math.max(0, (loan.principalAmount / averageLoan - 1) * 20)) : 0;
+        const amountRisk = averageLoan ? Math.min(20, Math.max(0, (safeMoney(loan.principalAmount) / averageLoan - 1) * 20)) : 0;
         return {
           customerId: customer.id,
           customerName: customer.name,
@@ -159,10 +186,10 @@ export default function InsightsScreen() {
       activeLoans: activeLoans.length,
       distributedThisMonth: loans
         .filter((loan) => toMillis(loan.startDate) >= monthStartMs)
-        .reduce((sum, loan) => sum + Number(loan.principalAmount || 0), 0),
+        .reduce((sum, loan) => sum + safeMoney(loan.principalAmount), 0),
       recoveredThisMonth: regularPayments
         .filter((payment) => toMillis(payment.paymentDate) >= monthStartMs)
-        .reduce((sum, payment) => sum + Number(payment.amountPaid || 0), 0),
+        .reduce((sum, payment) => sum + safeMoney(payment.amountPaid), 0),
       expectedThisWeek,
       actualThisWeek,
       dailyCollectionStreak,
@@ -198,6 +225,17 @@ export default function InsightsScreen() {
                 </View>
               ) : (
                 <>
+                  {loadError ? (
+                    <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
+                      <Text style={[styles.body, { color: colors.textSecondary }]}>Insights could not refresh from the network.</Text>
+                      <Pressable style={styles.forecastBtn} onPress={() => {
+                        setLoading(true);
+                        setSubscriptionVersion((version) => version + 1);
+                      }}>
+                        <Text style={styles.forecastBtnText}>Retry</Text>
+                      </Pressable>
+                    </View>
+                  ) : <>
                   <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
                     <Text style={[styles.sectionTitle, { color: colors.text }]}>Quick Stats</Text>
                     <View style={styles.statsGrid}>
@@ -293,12 +331,18 @@ export default function InsightsScreen() {
                           totalCollected: insight.recoveredThisMonth,
                           onTimePaymentRate: totalCustomers > 0 ? Math.round(((totalCustomers - overdue) / totalCustomers) * 100) : 100,
                           overdueRate: totalCustomers > 0 ? Math.round((overdue / totalCustomers) * 100) : 0,
-                          avgLoanAmount: loans.length > 0 ? loans.reduce((s, l) => s + Number(l.principalAmount || 0), 0) / loans.length : 0,
+                          avgLoanAmount: loans.length > 0 ? loans.reduce((s, l) => s + safeMoney(l.principalAmount), 0) / loans.length : 0,
                           weeklyCollections: [],
                         };
-                        const result = await askGeminiForecast(stats);
-                        setForecastText(result);
-                        setForecastLoading(false);
+                        try {
+                          const result = await askGeminiForecast(stats);
+                          setForecastText(result);
+                        } catch (error) {
+                          reportAppError(error, "insights-forecast");
+                          setForecastText("The forecast could not load. Please try again.");
+                        } finally {
+                          setForecastLoading(false);
+                        }
                       }}
                     >
                       {forecastLoading ? (
@@ -311,6 +355,7 @@ export default function InsightsScreen() {
                       </Text>
                     </Pressable>
                   </View>
+                  </>}
 
                 </>
               )}

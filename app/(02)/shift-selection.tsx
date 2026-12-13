@@ -36,6 +36,7 @@ import { useLanguage } from "../../src/language-context";
 import { translateTelugu } from "../../src/exports";
 import { groupNestedActivity } from "../../src/nested-activity";
 import { withMissingIndexFallback } from "../../src/firestore-query-fallback";
+import { reportAppError } from "../../src/error-logging";
 
 const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 const shortDays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -241,7 +242,7 @@ export default function ShiftSelectionScreen() {
       );
       const unsubAccounts = onSnapshot(qAccounts, (snap) => {
         setNestedAccounts(snap.docs.map(doc => doc.data()));
-      });
+      }, (error) => reportAppError(error, "dashboard-nested-accounts"));
 
       const todayStart = new Date();
       todayStart.setHours(0, 0, 0, 0);
@@ -254,7 +255,7 @@ export default function ShiftSelectionScreen() {
       );
       const unsubTxns = onSnapshot(qTxns, (snap) => {
         setNestedActivity(snap.docs.map(doc => doc.data()));
-      });
+      }, (error) => reportAppError(error, "dashboard-nested-transactions"));
 
       return () => {
         unsubAccounts();

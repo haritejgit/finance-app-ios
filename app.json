@@ -66,6 +66,12 @@
       "expo-web-browser"
     ],
     "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true,
+          "default": false
+        }
+      },
       "eas": {
         "projectId": "finance-app-expo"
       }

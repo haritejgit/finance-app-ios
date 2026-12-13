@@ -9,6 +9,7 @@ import { filterCustomersWithVillage } from "./utils";
 import type { Investment, Expense, NestedExpense } from "./repository";
 import type { InvestmentPlan } from "./investment-planning";
 import { calculateWalletBalances } from "./wallet-balances";
+import { reportAppError } from "./error-logging";
 
 export type CustomerState = "paid" | "pending" | "overdue" | "closed";
 
@@ -128,6 +129,20 @@ export type DashboardAnalytics = {
 const DASHBOARD_CACHE_PREFIX = "dashboardAnalytics:";
 const memoryAnalyticsCache: Record<string, DashboardAnalytics> = {};
 
+type OwnerDashboardSnapshot = {
+  complete: boolean;
+  villages: Village[];
+  customers: Customer[];
+  loans: Loan[];
+  payments: Payment[];
+  investments: Investment[];
+  expenses: Expense[];
+  balancingFund: number;
+  userProfile: any;
+  privateFinanceSettings: any;
+  investmentPlans: InvestmentPlan[];
+};
+
 export async function getCachedDashboardAnalytics(
   userId: string,
   nestedUserId?: string,
@@ -213,7 +228,12 @@ export function getExpectedWeeklyCollectionAmount(loan: Loan): number {
   return Math.min(loan.balanceAmount, Math.max(1, Math.round(principal / 10)));
 }
 
-export async function getDashboardAnalytics(userId: string, nestedUserId?: string, selectedVillageId?: string): Promise<DashboardAnalytics> {
+export async function getDashboardAnalytics(
+  userId: string,
+  nestedUserId?: string,
+  selectedVillageId?: string,
+  ownerSnapshot?: OwnerDashboardSnapshot
+): Promise<DashboardAnalytics> {
   // For nested users, never use cache — their collectionToday changes frequently
   const cacheKey = `${DASHBOARD_CACHE_PREFIX}${userId}:${nestedUserId || ""}:${selectedVillageId || "ALL"}:${startOfDay(Date.now())}`;
   let cached: DashboardAnalytics | null = null;
@@ -254,6 +274,19 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
       loansRaw = lSnap;
       paymentsRaw = pSnap;
       userProfile = userSnap.exists() ? userSnap.data() : {};
+    } else if (ownerSnapshot?.complete) {
+      // The owner subscriptions already read these exact documents. Reuse that
+      // snapshot instead of issuing a second full set of collection reads.
+      villages = ownerSnapshot.villages;
+      customersRaw = ownerSnapshot.customers;
+      loansRaw = ownerSnapshot.loans;
+      paymentsRaw = ownerSnapshot.payments;
+      investmentsRaw = ownerSnapshot.investments;
+      expensesRaw = ownerSnapshot.expenses;
+      bfAmount = ownerSnapshot.balancingFund;
+      userProfile = ownerSnapshot.userProfile;
+      privateFinanceSettings = ownerSnapshot.privateFinanceSettings;
+      privateInvestmentPlans = ownerSnapshot.investmentPlans;
     } else {
       // Owner user gets standard complete load
       const [vSnap, cSnap, lSnap, pSnap, iSnap, eSnap, bfSnap, userSnap, privateFinanceSnap, privatePlansSnap] = await Promise.all([
@@ -275,24 +308,14 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
       investmentsRaw = iSnap;
       expensesRaw = eSnap;
       if (bfSnap.exists()) {
-        bfAmount = Number(bfSnap.data().amount || 0);
+        bfAmount = money(bfSnap.data().amount);
       }
       userProfile = userSnap.exists() ? userSnap.data() : {};
       privateFinanceSettings = privateFinanceSnap.exists() ? privateFinanceSnap.data() : {};
       privateInvestmentPlans = privatePlansSnap.docs.map((plan) => plan.data() as InvestmentPlan);
     }
   } catch (error: any) {
-    console.error("Dashboard analytics build failed:", error);
-    // Write warning to debug logs
-    const { addDoc, collection: col } = await import("firebase/firestore");
-    await addDoc(col(db, "debugLogs"), {
-      timestamp: Date.now(),
-      message: "getDashboardAnalytics core load failed",
-      errorMessage: error?.message || null,
-      errorStack: error?.stack || null,
-      userId,
-      nestedUserId
-    }).catch(() => {});
+    reportAppError(error, "dashboard-data-load");
 
     if (cached) return cached;
     throw error;
@@ -307,65 +330,40 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
 
     try {
       const ntSnap = await getDocs(query(collection(db, "nestedTransactions"), where("nestedUid", "==", nestedUserId)));
-      nestedTxns = ntSnap.docs.map(doc => ({ id: doc.id, ...doc.data() as any }));
+      nestedTxns = ntSnap.docs.map(doc => ({ id: doc.id, ...doc.data() as any, amount: money(doc.data().amount) }));
     } catch (err: any) {
-      console.error("[Analytics] Failed to fetch nestedTransactions:", err);
-      const { addDoc, collection: col } = await import("firebase/firestore");
-      await addDoc(col(db, "debugLogs"), {
-        timestamp: Date.now(),
-        message: "Failed to fetch nestedTransactions in getDashboardAnalytics",
-        errorMessage: err?.message || null,
-        nestedUserId
-      }).catch(() => {});
+      reportAppError(err, "dashboard-nested-transactions-load");
     }
 
     try {
       const ncSnap = await getDocs(query(collection(db, "nestedCustomers"), where("nestedUserId", "==", nestedUserId)));
       nestedCusts = ncSnap.docs.map(doc => ({ id: doc.id, ...doc.data() as any, isTemp: true }));
     } catch (err: any) {
-      console.error("[Analytics] Failed to fetch nestedCustomers:", err);
-      const { addDoc, collection: col } = await import("firebase/firestore");
-      await addDoc(col(db, "debugLogs"), {
-        timestamp: Date.now(),
-        message: "Failed to fetch nestedCustomers in getDashboardAnalytics",
-        errorMessage: err?.message || null,
-        nestedUserId
-      }).catch(() => {});
+      reportAppError(err, "dashboard-nested-customers-load");
     }
 
     try {
       const nestedBfSnap = await getDoc(doc(db, "balancingFund", nestedBfDocId));
       if (nestedBfSnap.exists()) {
-        nestedBfAmount = Number(nestedBfSnap.data().amount || 0);
+      nestedBfAmount = money(nestedBfSnap.data().amount);
       } else {
         const nestedAccSnap = await getDoc(doc(db, "nestedAccounts", nestedUserId));
         if (nestedAccSnap.exists()) {
-          nestedBfAmount = Number(nestedAccSnap.data().balancingFund || 0);
+          nestedBfAmount = money(nestedAccSnap.data().balancingFund);
         }
       }
     } catch (err: any) {
-      console.error("[Analytics] Failed to fetch nested balancingFund:", err);
-      const { addDoc, collection: col } = await import("firebase/firestore");
-      await addDoc(col(db, "debugLogs"), {
-        timestamp: Date.now(),
-        message: "Failed to fetch nested balancingFund in getDashboardAnalytics",
-        errorMessage: err?.message || null,
-        nestedBfDocId
-      }).catch(() => {});
+      reportAppError(err, "dashboard-nested-balance-load");
     }
 
     try {
       const nestedExpSnap = await getDocs(query(collection(db, "nestedExpenses"), where("nestedUid", "==", nestedUserId)));
-      nestedExpenses = nestedExpSnap.docs.map(d => d.data() as NestedExpense);
+      nestedExpenses = nestedExpSnap.docs.map((docSnap) => ({
+        ...docSnap.data() as NestedExpense,
+        amount: money(docSnap.data().amount),
+      }));
     } catch (err: any) {
-      console.error("[Analytics] Failed to fetch nestedExpenses:", err);
-      const { addDoc, collection: col } = await import("firebase/firestore");
-      await addDoc(col(db, "debugLogs"), {
-        timestamp: Date.now(),
-        message: "Failed to fetch nestedExpenses in getDashboardAnalytics",
-        errorMessage: err?.message || null,
-        nestedUserId
-      }).catch(() => {});
+      reportAppError(err, "dashboard-nested-expenses-load");
     }
   }
 
@@ -396,7 +394,7 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
     customersRaw = [...customersRaw, ...nestedCustsFormatted];
     
     nestedCustsFormatted.forEach(c => {
-      const principal = Number(c.principal || 10000);
+      const principal = money(c.principal) || 10000;
       const interest = principal * 0.2;
       const totalPayable = principal + interest;
       loansRaw.push({
@@ -512,17 +510,17 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
     .reduce((sum, loan) => sum + loan.distributedAmount, 0);
 
   // Investment & Expense calculations
-  const totalInvestments = investmentsRaw.reduce((sum, inv) => sum + (inv.amount || 0), 0);
-  const totalExpenses = expensesRaw.reduce((sum, exp) => sum + (exp.amount || 0), 0);
+  const totalInvestments = investmentsRaw.reduce((sum, inv) => sum + money(inv.amount), 0);
+  const totalExpenses = expensesRaw.reduce((sum, exp) => sum + money(exp.amount), 0);
   const monthlyInvestments = investmentsRaw
     .filter((inv) => inv.date >= monthStart && inv.date <= monthEnd)
-    .reduce((sum, inv) => sum + (inv.amount || 0), 0);
+    .reduce((sum, inv) => sum + money(inv.amount), 0);
   const monthlyExpenses = expensesRaw
     .filter((exp) => exp.date >= monthStart && exp.date <= monthEnd)
-    .reduce((sum, exp) => sum + (exp.amount || 0), 0);
+    .reduce((sum, exp) => sum + money(exp.amount), 0);
   const previousMonthlyExpenses = expensesRaw
     .filter((exp) => exp.date >= previousMonthStart && exp.date <= previousMonthEnd)
-    .reduce((sum, exp) => sum + (exp.amount || 0), 0);
+    .reduce((sum, exp) => sum + money(exp.amount), 0);
 
   // Net cash position: BF + Investments + Collections - Distributions - Expenses
   const totalDistributed = loans
@@ -543,17 +541,17 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
       label,
       collection: regularPayments
         .filter((payment) => payment.paymentDate >= start && payment.paymentDate <= end)
-        .reduce((sum, payment) => sum + payment.amountPaid, 0),
+        .reduce((sum, payment) => sum + money(payment.amountPaid), 0),
       distribution: loans
         .filter((loan) => loan.startDate >= start && loan.startDate <= end && allCustomersById.has(loan.customerId))
         .reduce((sum, loan) => sum + loan.distributedAmount, 0),
       dues: payments.filter((payment) => (payment.paymentType === "DUE" || (payment as any).type === "DUE") && payment.paymentDate >= start && payment.paymentDate <= end).length,
       investments: investmentsRaw
         .filter((inv) => inv.date >= start && inv.date <= end)
-        .reduce((sum, inv) => sum + (inv.amount || 0), 0),
+        .reduce((sum, inv) => sum + money(inv.amount), 0),
       expenses: expensesRaw
         .filter((exp) => exp.date >= start && exp.date <= end)
-        .reduce((sum, exp) => sum + (exp.amount || 0), 0),
+        .reduce((sum, exp) => sum + money(exp.amount), 0),
     };
   });
 
@@ -566,16 +564,16 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
       year,
       collected: regularPayments
         .filter((p) => p.paymentDate >= start && p.paymentDate <= end)
-        .reduce((sum, p) => sum + p.amountPaid, 0),
+        .reduce((sum, p) => sum + money(p.amountPaid), 0),
       distributed: loans
         .filter((l) => l.startDate >= start && l.startDate <= end && allCustomersById.has(l.customerId))
         .reduce((sum, l) => sum + l.distributedAmount, 0),
       invested: investmentsRaw
         .filter((inv) => inv.date >= start && inv.date <= end)
-        .reduce((sum, inv) => sum + (inv.amount || 0), 0),
+        .reduce((sum, inv) => sum + money(inv.amount), 0),
       expenses: expensesRaw
         .filter((exp) => exp.date >= start && exp.date <= end)
-        .reduce((sum, exp) => sum + (exp.amount || 0), 0),
+        .reduce((sum, exp) => sum + money(exp.amount), 0),
     };
   });
 
@@ -584,14 +582,14 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
     const end = start + DAY - 1;
     const inflow = regularPayments
       .filter((payment) => payment.paymentDate >= start && payment.paymentDate <= end)
-      .reduce((sum, payment) => sum + payment.amountPaid, 0);
+      .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
     const outflow =
       loans
         .filter((loan) => loan.startDate >= start && loan.startDate <= end && allCustomersById.has(loan.customerId))
         .reduce((sum, loan) => sum + loan.distributedAmount, 0) +
       expensesRaw
         .filter((expense) => expense.date >= start && expense.date <= end)
-        .reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0);
+        .reduce((sum, expense) => sum + money(expense.amount), 0);
     return {
       label: new Date(start).toLocaleDateString("en-IN", { day: "2-digit", month: "short" }),
       date: start,
@@ -609,7 +607,7 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
     const existing = expenseMap.get(key);
     expenseMap.set(key, {
       description: existing?.description ?? desc,
-      amount: (existing?.amount ?? 0) + (Number(exp.amount) || 0),
+      amount: (existing?.amount ?? 0) + money(exp.amount),
     });
   });
   const expenseBreakdown: ExpenseBreakdownItem[] = Array.from(expenseMap.values())
@@ -716,7 +714,7 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
         dueWeekIndices.add(weekIndex);
         duePaymentDates.push(toMillis(p.paymentDate));
       } else if (isRealCollectionPayment(p)) {
-        regularPaidWeeks.set(weekIndex, (regularPaidWeeks.get(weekIndex) ?? 0) + Number(p.amountPaid || 0));
+        regularPaidWeeks.set(weekIndex, (regularPaidWeeks.get(weekIndex) ?? 0) + money(p.amountPaid));
       }
     });
 
@@ -873,10 +871,10 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
     if (!payment.customerId) return;
     weekCollectionByCustomerId.set(
       payment.customerId,
-      (weekCollectionByCustomerId.get(payment.customerId) ?? 0) + payment.amountPaid
+      (weekCollectionByCustomerId.get(payment.customerId) ?? 0) + money(payment.amountPaid)
     );
   });
-  const weekDues = payments.filter(p => p.paymentDate >= weekStartVal && (p.paymentType === "DUE" || p.type === "DUE") && Number(p.amountPaid || 0) === 0);
+  const weekDues = payments.filter(p => p.paymentDate >= weekStartVal && (p.paymentType === "DUE" || p.type === "DUE") && money(p.amountPaid) === 0);
   const weekDueCustomerIds = new Set(weekDues.map(p => p.customerId));
 
   routes.forEach((day) => {
@@ -988,36 +986,36 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
   if (nestedUserId) {
     // 1. Calculate collections from nestedTxns (including renewals, excluding dues)
     const nestedRegularTxns = nestedTxns.filter(t => t.type === "payment" || t.type === "regular" || t.type === "CASH" || t.type === "PHONE" || t.type === "RENEWAL_CLOSURE");
-    const totalColl = nestedRegularTxns.reduce((sum, t) => sum + (t.amount || 0), 0);
+    const totalColl = nestedRegularTxns.reduce((sum, t) => sum + money(t.amount), 0);
     
     const monthlyRev = nestedRegularTxns
       .filter(t => t.date >= monthStart && t.date <= monthEnd)
-      .reduce((sum, t) => sum + (t.amount || 0), 0);
+      .reduce((sum, t) => sum + money(t.amount), 0);
       
     const collToday = nestedRegularTxns
       .filter(t => t.date >= todayStart && t.date <= todayEnd)
-      .reduce((sum, t) => sum + (t.amount || 0), 0);
+      .reduce((sum, t) => sum + money(t.amount), 0);
 
     // 2. Calculate disbursements (nestedCustomers registrations + renewals)
     const nestedRenewalDisbursements = nestedTxns.filter(t => t.type === "RENEWAL_DISBURSEMENT");
     const nestedNetDisbursed = (record: any, principal: number) => getRecordedNetDisbursement({ principalAmount: principal, processingFeeCharged: record.processingFeeCharged, processingFeeAmount: record.processingFeeAmount });
     
-    const totalDisb = nestedCusts.reduce((sum, c) => sum + nestedNetDisbursed(c, Number(c.principal || 0)), 0)
-      + nestedRenewalDisbursements.reduce((sum, t) => sum + nestedNetDisbursed(t, Number(t.amount || 0)), 0);
+    const totalDisb = nestedCusts.reduce((sum, c) => sum + nestedNetDisbursed(c, money(c.principal)), 0)
+      + nestedRenewalDisbursements.reduce((sum, t) => sum + nestedNetDisbursed(t, money(t.amount)), 0);
 
     const disbThisMonth = nestedCusts
       .filter(c => c.createdAt >= monthStart && c.createdAt <= monthEnd)
-      .reduce((sum, c) => sum + nestedNetDisbursed(c, Number(c.principal || 0)), 0)
+      .reduce((sum, c) => sum + nestedNetDisbursed(c, money(c.principal)), 0)
       + nestedRenewalDisbursements
       .filter(t => t.date >= monthStart && t.date <= monthEnd)
-      .reduce((sum, t) => sum + nestedNetDisbursed(t, Number(t.amount || 0)), 0);
+      .reduce((sum, t) => sum + nestedNetDisbursed(t, money(t.amount)), 0);
 
     const disbToday = nestedCusts
       .filter(c => c.createdAt >= todayStart && c.createdAt <= todayEnd)
-      .reduce((sum, c) => sum + nestedNetDisbursed(c, Number(c.principal || 0)), 0)
+      .reduce((sum, c) => sum + nestedNetDisbursed(c, money(c.principal)), 0)
       + nestedRenewalDisbursements
       .filter(t => t.date >= todayStart && t.date <= todayEnd)
-      .reduce((sum, t) => sum + nestedNetDisbursed(t, Number(t.amount || 0)), 0);
+      .reduce((sum, t) => sum + nestedNetDisbursed(t, money(t.amount)), 0);
 
     // 3. Calculate wallet balances
     let cashColl = 0;
@@ -1025,22 +1023,22 @@ export async function getDashboardAnalytics(userId: string, nestedUserId?: strin
     nestedRegularTxns.forEach(t => {
       const tNotes = t.notes || "";
       const isPhone = tNotes.toUpperCase().includes("PHONE") || t.type === "PHONE";
-      if (isPhone) phonePeColl += (t.amount || 0);
-      else cashColl += (t.amount || 0);
+      if (isPhone) phonePeColl += money(t.amount);
+      else cashColl += money(t.amount);
     });
 
     let disburseCash = 0;
     let disbursePhone = 0;
     nestedCusts.forEach(c => {
       const isPhone = c.disbursementMode === "PHONE";
-      const actualDisb = nestedNetDisbursed(c, Number(c.principal || 0));
+      const actualDisb = nestedNetDisbursed(c, money(c.principal));
       if (isPhone) disbursePhone += actualDisb;
       else disburseCash += actualDisb;
     });
     nestedRenewalDisbursements.forEach(t => {
       const tNotes = t.notes || "";
       const isPhone = tNotes.toUpperCase().includes("PHONE") || t.type === "PHONE";
-      const actualDisb = nestedNetDisbursed(t, Number(t.amount || 0));
+      const actualDisb = nestedNetDisbursed(t, money(t.amount));
       if (isPhone) disbursePhone += actualDisb;
       else disburseCash += actualDisb;
     });
@@ -1132,13 +1130,33 @@ export function subscribeDashboardAnalytics(
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshInProgress = false;
   let refreshPending = false;
+  const ownerSnapshot: OwnerDashboardSnapshot = {
+    complete: false,
+    villages: [],
+    customers: [],
+    loans: [],
+    payments: [],
+    investments: [],
+    expenses: [],
+    balancingFund: 0,
+    userProfile: {},
+    privateFinanceSettings: {},
+    investmentPlans: [],
+  };
+  const ownerSnapshotKeys = new Set<string>();
+  const requiredOwnerSnapshotKeys = [
+    "villages", "customers", "loans", "payments", "investments", "expenses",
+    "balancingFund", "userProfile", "privateFinanceSettings", "investmentPlans",
+  ];
 
   // Immediately emit cached analytics so the dashboard opens instantaneously!
-  void getCachedDashboardAnalytics(userId, nestedUserId, selectedVillageId).then((cached) => {
-    if (cached && !cancelled) {
-      onData(cached);
-    }
-  });
+  void getCachedDashboardAnalytics(userId, nestedUserId, selectedVillageId)
+    .then((cached) => {
+      if (cached && !cancelled) onData(cached);
+    })
+    .catch((error) => {
+      if (!cancelled) onError?.(error);
+    });
 
   const refresh = () => {
     if (refreshTimer) clearTimeout(refreshTimer);
@@ -1151,7 +1169,12 @@ export function subscribeDashboardAnalytics(
       }
 
       refreshInProgress = true;
-      getDashboardAnalytics(userId, nestedUserId, selectedVillageId)
+      getDashboardAnalytics(
+        userId,
+        nestedUserId,
+        selectedVillageId,
+        !nestedUserId && ownerSnapshot.complete ? ownerSnapshot : undefined
+      )
         .then((analytics) => {
           if (!cancelled) onData(analytics);
         })
@@ -1174,17 +1197,8 @@ export function subscribeDashboardAnalytics(
     return onSnapshot(
       query(collection(db, name), where("userId", "==", userId)),
       refresh,
-      async (error) => {
-        console.warn(`[Analytics] Watch failed for ${name}:`, error);
-        if (nestedUserId) {
-          const { addDoc, collection: col } = await import("firebase/firestore");
-          await addDoc(col(db, "debugLogs"), {
-            timestamp: Date.now(),
-            message: `Watch failed for ${name}`,
-            errorMessage: error?.message || null,
-            nestedUserId
-          }).catch(() => {});
-        }
+      (error) => {
+        reportAppError(error, `analytics-watch-${name}`);
         if (isCritical || !nestedUserId) {
           onError?.(error);
         }
@@ -1193,55 +1207,74 @@ export function subscribeDashboardAnalytics(
   };
 
   const watchNested = (name: string, field: string, val: string) =>
-    onSnapshot(query(collection(db, name), where(field, "==", val)), refresh, async (error) => {
-      console.error(`[Analytics] Nested watch failed for ${name}:`, error);
-      if (nestedUserId) {
-        const { addDoc, collection: col } = await import("firebase/firestore");
-        await addDoc(col(db, "debugLogs"), {
-          timestamp: Date.now(),
-          message: `Nested watch failed for ${name}`,
-          errorMessage: error?.message || null,
-          nestedUserId
-        })
-        .catch(() => {});
-      }
+    onSnapshot(query(collection(db, name), where(field, "==", val)), refresh, (error) => {
+      reportAppError(error, `nested-analytics-watch-${name}`);
       onError?.(error);
     });
 
-  const unsubs = [
-    watch("villages"),
-    watch("customers"),
-    watch("loans"),
-    watch("payments"),
-    watch("investments"),
-    watch("expenses"),
-    onSnapshot(doc(db, "users", userId), refresh, (error) => onError?.(error)),
-  ];
-
+  const unsubs: Unsubscribe[] = [];
   if (!nestedUserId) {
+    const acceptOwnerSnapshot = (key: string) => {
+      ownerSnapshotKeys.add(key);
+      ownerSnapshot.complete = requiredOwnerSnapshotKeys.every((requiredKey) => ownerSnapshotKeys.has(requiredKey));
+      if (ownerSnapshot.complete) refresh();
+    };
+    const reportOwnerSnapshotError = (error: Error, key: string) => {
+      reportAppError(error, `dashboard-snapshot-${key}`);
+      onError?.(error);
+    };
+    const collectionKeys = ["villages", "customers", "loans", "payments", "investments", "expenses"] as const;
+    for (const key of collectionKeys) {
+      unsubs.push(onSnapshot(
+        query(collection(db, key), where("userId", "==", userId)),
+        (snapshot) => {
+          const docs = snapshot.docs.map((docSnap) => ({ ...docSnap.data(), id: docSnap.id }));
+          if (key === "villages") ownerSnapshot.villages = docs as Village[];
+          else if (key === "customers") ownerSnapshot.customers = docs as Customer[];
+          else if (key === "loans") ownerSnapshot.loans = docs as Loan[];
+          else if (key === "payments") ownerSnapshot.payments = docs as Payment[];
+          else if (key === "investments") ownerSnapshot.investments = docs as Investment[];
+          else ownerSnapshot.expenses = docs as Expense[];
+          acceptOwnerSnapshot(key);
+        },
+        (error) => reportOwnerSnapshotError(error, key)
+      ));
+    }
     unsubs.push(
-      onSnapshot(doc(db, "users", userId, "privateFinance", "settings"), refresh, (error) => onError?.(error)),
-      onSnapshot(collection(db, "users", userId, "investmentPlans"), refresh, (error) => onError?.(error))
+      onSnapshot(doc(db, "balancingFund", userId), (snapshot) => {
+        ownerSnapshot.balancingFund = snapshot.exists() ? money(snapshot.data().amount) : 0;
+        acceptOwnerSnapshot("balancingFund");
+      }, (error) => reportOwnerSnapshotError(error, "balancingFund")),
+      onSnapshot(doc(db, "users", userId), (snapshot) => {
+        ownerSnapshot.userProfile = snapshot.exists() ? snapshot.data() : {};
+        acceptOwnerSnapshot("userProfile");
+      }, (error) => reportOwnerSnapshotError(error, "userProfile")),
+      onSnapshot(doc(db, "users", userId, "privateFinance", "settings"), (snapshot) => {
+        ownerSnapshot.privateFinanceSettings = snapshot.exists() ? snapshot.data() : {};
+        acceptOwnerSnapshot("privateFinanceSettings");
+      }, (error) => reportOwnerSnapshotError(error, "privateFinanceSettings")),
+      onSnapshot(collection(db, "users", userId, "investmentPlans"), (snapshot) => {
+        ownerSnapshot.investmentPlans = snapshot.docs.map((plan) => plan.data() as InvestmentPlan);
+        acceptOwnerSnapshot("investmentPlans");
+      }, (error) => reportOwnerSnapshotError(error, "investmentPlans"))
     );
-  }
-
-  if (nestedUserId) {
+  } else {
     unsubs.push(
+      watch("villages"),
+      watch("customers"),
+      watch("loans"),
+      watch("payments"),
+      watch("investments"),
+      watch("expenses"),
+      onSnapshot(doc(db, "users", userId), refresh, (error) => onError?.(error)),
       watchNested("nestedTransactions", "nestedUid", nestedUserId),
       watchNested("nestedCustomers", "nestedUserId", nestedUserId),
       watchNested("nestedExpenses", "nestedUid", nestedUserId),
       onSnapshot(
         query(collection(db, "balancingFund"), where("userId", "==", userId)),
         refresh,
-        async (error) => {
-          console.warn("[Analytics] Watch balancingFund failed:", error);
-          const { addDoc, collection: col } = await import("firebase/firestore");
-          await addDoc(col(db, "debugLogs"), {
-            timestamp: Date.now(),
-            message: "Watch balancingFund failed",
-            errorMessage: error?.message || null,
-            nestedUserId
-          }).catch(() => {});
+        (error) => {
+          reportAppError(error, "nested-analytics-balancing-watch");
           // balancingFund watch failure is non-critical for nested user
         }
       )

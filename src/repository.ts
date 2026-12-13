@@ -36,6 +36,7 @@ import { validateInvestmentPlan, type InvestmentPlan } from "./investment-planni
 import { assertNoConflictingActiveLoan, selectLoanForCustomer } from "./loan-selection";
 import { assertRenewalRevision } from "./renewal-workflow";
 import { filterCustomersWithVillage } from "./utils";
+import { reportAppError } from "./error-logging";
 
 const coll = {
   villages: collection(db, "villages"),
@@ -2793,6 +2794,7 @@ export function subscribeWalletData(
   };
 
   const handleError = (err: unknown) => {
+    reportAppError(err, "wallet-data-snapshot");
     if (!cancelled) onError?.(err);
   };
 

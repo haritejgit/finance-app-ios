@@ -12,6 +12,9 @@ import { ThemeProvider, useTheme } from "../src/theme-context";
 import Toast from "react-native-toast-message";
 import { LanguageProvider } from "../src/language-context";
 import { ReducedMotionProvider } from "../src/useReducedMotion";
+import { reportAppError } from "../src/error-logging";
+
+export { RouteErrorBoundary as ErrorBoundary } from "../src/ErrorBoundary";
 
 void SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
@@ -27,10 +30,19 @@ function RootLayoutContent() {
       const message = String(event.reason?.message ?? event.reason ?? "");
       if (message.includes("NetworkError: A network error occurred")) {
         event.preventDefault();
+        return;
       }
+      reportAppError(event.reason, "unhandled-rejection");
+    };
+    const handleWindowError = (event: ErrorEvent) => {
+      reportAppError(event.error || new Error(event.message), "window-error");
     };
     window.addEventListener("unhandledrejection", handleTransientNetworkError);
-    return () => window.removeEventListener("unhandledrejection", handleTransientNetworkError);
+    window.addEventListener("error", handleWindowError);
+    return () => {
+      window.removeEventListener("unhandledrejection", handleTransientNetworkError);
+      window.removeEventListener("error", handleWindowError);
+    };
   }, []);
 
   useEffect(() => {

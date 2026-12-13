@@ -1,6 +1,8 @@
 import React from "react";
+import type { ErrorBoundaryProps } from "expo-router";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { colors } from "./theme";
+import { reportAppError } from "./error-logging";
 
 type State = { error: Error | null };
 
@@ -12,7 +14,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
   }
 
   componentDidCatch(error: Error) {
-    console.error("Unhandled app error", error);
+    reportAppError(error, "root-boundary");
   }
 
   render() {
@@ -30,6 +32,22 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
       </View>
     );
   }
+}
+
+export function RouteErrorBoundary({ error, retry }: ErrorBoundaryProps) {
+  React.useEffect(() => {
+    reportAppError(error, "route-boundary");
+  }, [error]);
+
+  return (
+    <View style={styles.root}>
+      <Text style={styles.title}>This screen hit a problem</Text>
+      <Text style={styles.body}>Your saved data is safe. Retry this screen to continue.</Text>
+      <Pressable style={styles.button} onPress={() => { void retry(); }}>
+        <Text style={styles.buttonText}>Try again</Text>
+      </Pressable>
+    </View>
+  );
 }
 
 const styles = StyleSheet.create({

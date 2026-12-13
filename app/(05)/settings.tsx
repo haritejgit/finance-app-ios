@@ -20,6 +20,7 @@ import { getRecordedNetDisbursement } from "../../src/processing-fee";
 import { useLanguage } from "../../src/language-context";
 import { createNestedAuthUser, updateNestedAccountStatus, deleteNestedAccount, reconcileNestedTransactions } from "../../src/repository";
 import { showToast } from "../../src/notify";
+import { reportAppError } from "../../src/error-logging";
 
 const BUSINESS_START_DATE = new Date(2026, 3, 1).getTime();
 
@@ -58,6 +59,7 @@ export default function SettingsScreen() {
 
   const [nestedAccounts, setNestedAccounts] = useState<any[]>([]);
   const [nestedTransactionsList, setNestedTransactionsList] = useState<any[]>([]);
+  const [nestedDataError, setNestedDataError] = useState(false);
   const [registerEmail, setRegisterEmail] = useState("");
   const [registerPassword, setRegisterPassword] = useState("");
   const [registerLabel, setRegisterLabel] = useState("");
@@ -72,16 +74,21 @@ export default function SettingsScreen() {
   const [isExportingNested, setIsExportingNested] = useState(false);
 
   useEffect(() => {
+    setNestedDataError(false);
+    const handleNestedDataError = (error: Error, source: string) => {
+      reportAppError(error, `settings-${source}`);
+      setNestedDataError(true);
+    };
     if (user?.uid && isOwner) {
       const qAcc = query(collection(db, "nestedAccounts"), where("ownerUid", "==", user.uid));
       const unsubAcc = onSnapshot(qAcc, (snap) => {
         setNestedAccounts(snap.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() })));
-      });
+      }, (error) => handleNestedDataError(error, "accounts"));
 
       const qTxns = query(collection(db, "nestedTransactions"), where("ownerUid", "==", user.uid), where("exported", "==", false));
       const unsubTxns = onSnapshot(qTxns, (snap) => {
         setNestedTransactionsList(snap.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() })));
-      });
+      }, (error) => handleNestedDataError(error, "transactions"));
 
       return () => {
         unsubAcc();
@@ -91,7 +98,7 @@ export default function SettingsScreen() {
       const qTxns = query(collection(db, "nestedTransactions"), where("nestedUid", "==", user.uid), where("exported", "==", false));
       const unsubTxns = onSnapshot(qTxns, (snap) => {
         setNestedTransactionsList(snap.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() })));
-      });
+      }, (error) => handleNestedDataError(error, "transactions"));
       return unsubTxns;
     }
   }, [user?.uid, isOwner]);
@@ -1000,6 +1007,12 @@ export default function SettingsScreen() {
             <Text style={styles.title}>{t("settingsTitle")}</Text>
             <Text style={styles.subtitle}>{t("accountDetails")}</Text>
           </View>
+
+          {nestedDataError && (
+            <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.error }]}>
+              <Text style={[styles.value, { color: colors.error }]}>Some account activity could not refresh. Reopen this screen to retry.</Text>
+            </View>
+          )}
 
           <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
             <View style={styles.infoRow}>

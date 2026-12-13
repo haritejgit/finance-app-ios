@@ -14,6 +14,7 @@ import {
 } from "firebase/auth";
 import { auth, db } from "./firebase";
 import { doc, getDoc } from "firebase/firestore";
+import { reportAppError } from "./error-logging";
 
 type AuthUserProfile = {
   role: "owner" | "nested";
@@ -62,11 +63,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let active = true;
     let inFlightUid: string | null = null;
+    let currentUid: string | null = null;
+
+    const isCurrentUser = (uid: string) => active && currentUid === uid;
 
     const handleProfileLoading = async (uid: string, email: string) => {
       // First check cache to unblock UI immediately
       const cached = await getCachedProfile(uid);
-      if (cached && active) {
+      if (cached && isCurrentUser(uid)) {
         setUserProfile(cached);
         setLoading(false);
       }
@@ -137,10 +141,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       if (!active) return;
       if (nextUser) {
+        currentUid = nextUser.uid;
         setUser(nextUser);
         // Fast-path: check cached profile immediately
         getCachedProfile(nextUser.uid).then((cached) => {
-          if (active && cached) {
+          if (isCurrentUser(nextUser.uid) && cached) {
             setUserProfile(cached);
             setLoading(false);
           }
@@ -151,29 +156,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         try {
           const res = await handleProfileLoading(nextUser.uid, nextUser.email || "");
+          if (!isCurrentUser(nextUser.uid)) return;
           if (res.shouldSignOut) {
             await signOut(auth);
-            if (active) {
+            if (isCurrentUser(nextUser.uid)) {
               setUser(null);
               setUserProfile(null);
               setLoading(false);
             }
             return;
           }
-          if (active) {
+          if (isCurrentUser(nextUser.uid)) {
             setUserProfile(res.profile);
           }
         } catch (e) {
-          console.error("Error loading user profile", e);
-          if (active) {
+          reportAppError(e, "auth-profile-load");
+          if (isCurrentUser(nextUser.uid)) {
             setUserProfile((prev) => prev || { role: "owner", parentUid: null, active: true });
           }
         } finally {
-          if (active) {
+          if (isCurrentUser(nextUser.uid)) {
             setLoading(false);
           }
         }
       } else {
+        currentUid = null;
         if (active) {
           setUser(null);
           setUserProfile(null);
@@ -186,41 +193,48 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!active) return;
       const currentUser = auth.currentUser;
       if (currentUser) {
+        if (currentUid && currentUid !== currentUser.uid) return;
+        currentUid = currentUser.uid;
         setUser(currentUser);
         if (inFlightUid === currentUser.uid) return;
         inFlightUid = currentUser.uid;
 
         try {
           const res = await handleProfileLoading(currentUser.uid, currentUser.email || "");
+          if (!isCurrentUser(currentUser.uid)) return;
           if (res.shouldSignOut) {
             await signOut(auth);
-            if (active) {
+            if (isCurrentUser(currentUser.uid)) {
               setUser(null);
               setUserProfile(null);
               setLoading(false);
             }
             return;
           }
-          if (active) {
+          if (isCurrentUser(currentUser.uid)) {
             setUserProfile(res.profile);
           }
         } catch (e) {
-          console.error("Error loading user profile in authReady", e);
-          if (active) {
+          reportAppError(e, "auth-ready-profile-load");
+          if (isCurrentUser(currentUser.uid)) {
             setUserProfile((prev) => prev || { role: "owner", parentUid: null, active: true });
           }
         } finally {
-          if (active) {
+          if (isCurrentUser(currentUser.uid)) {
             setLoading(false);
           }
         }
       } else {
+        currentUid = null;
         if (active) {
           setUser(null);
           setUserProfile(null);
           setLoading(false);
         }
       }
+    }).catch((error) => {
+      reportAppError(error, "auth-state-ready");
+      if (active) setLoading(false);
     });
 
     return () => {
