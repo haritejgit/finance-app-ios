@@ -1,13 +1,14 @@
 import { LinearGradient } from "expo-linear-gradient";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useMemo, useRef, useState } from "react";
 import { Alert, Dimensions, FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { useAuth } from "../../../src/auth-context";
 import { AnimatedListItem } from "../../../src/components/AnimatedListItem";
 import { AnimatedScreen } from "../../../src/components/AnimatedScreen";
 import { useTheme } from "../../../src/theme-context";
-import { addVillage, deleteVillage, getVillages, updateVillageDayShift, updateVillageName } from "../../../src/repository";
+import { addVillage, deleteVillage, getVillages, getVillagesFromCache, updateVillageDayShift, updateVillageName } from "../../../src/repository";
 import { Village } from "../../../src/types";
+import { getVillageLoadMessage } from "../../../src/village-errors";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import Icon from "../../../src/Icon";
 import { useLanguage } from "../../../src/language-context";
@@ -60,26 +61,59 @@ export default function VillageListScreen() {
   const [moveDateError, setMoveDateError] = useState("");
   const [moveSaving, setMoveSaving] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isUpdating, setIsUpdating] = useState(false);
+  const [hasVillageSnapshot, setHasVillageSnapshot] = useState(false);
+  const hasVillageSnapshotRef = useRef(false);
+  const requestId = useRef(0);
   const [renameModalVisible, setRenameModalVisible] = useState(false);
   const [villageToRename, setVillageToRename] = useState<Village | null>(null);
   const [renameInput, setRenameInput] = useState("");
   const [renameSaving, setRenameSaving] = useState(false);
+  const [addSaving, setAddSaving] = useState(false);
+  const [deleteSaving, setDeleteSaving] = useState(false);
 
   const reload = useCallback(async (options?: { fresh?: boolean }) => {
+    const activeRequestId = ++requestId.current;
     if (!user || !effectiveOwnerId) {
       setLoading(false);
       return;
     }
     try {
-      setLoading(true);
-      setLoadError(false);
-      setVillages(await getVillages(effectiveOwnerId, options?.fresh ? false : true));
+      setLoadError(null);
+      setIsUpdating(true);
+      if (!hasVillageSnapshotRef.current) setLoading(true);
+
+      // Paint IndexedDB/Firestore cache immediately, then refresh from server.
+      const cachedVillages = await getVillagesFromCache(effectiveOwnerId);
+      if (activeRequestId !== requestId.current) return;
+      if (cachedVillages !== null) {
+        setVillages(cachedVillages);
+        hasVillageSnapshotRef.current = true;
+        setHasVillageSnapshot(true);
+        setLoading(false);
+      }
+
+      const freshVillages = await getVillages(
+        effectiveOwnerId,
+        options?.fresh ? false : true,
+        (error) => {
+          if (activeRequestId === requestId.current) setLoadError(getVillageLoadMessage(error));
+        },
+      );
+      if (activeRequestId !== requestId.current) return;
+      setVillages(freshVillages);
+      hasVillageSnapshotRef.current = true;
+      setHasVillageSnapshot(true);
+      // Preserve the refresh error set by the cache fallback callback.
     } catch (error) {
-      console.error("Failed to load villages:", error);
-      setLoadError(true);
+      if (activeRequestId !== requestId.current) return;
+      setLoadError(getVillageLoadMessage(error));
     } finally {
-      setLoading(false);
+      if (activeRequestId === requestId.current) {
+        setLoading(false);
+        setIsUpdating(false);
+      }
     }
   }, [user, effectiveOwnerId]);
 
@@ -87,6 +121,7 @@ export default function VillageListScreen() {
     // Wait for Firebase Auth to resolve before fetching
     if (authLoading) return;
     reload({ fresh: true });
+    return () => { requestId.current += 1; };
   }, [authLoading, reload]));
 
   const filtered = useMemo(() => villages.filter((v) => v.dayOfWeek === day && v.shift === shift), [villages, day, shift]);
@@ -176,10 +211,17 @@ export default function VillageListScreen() {
   };
 
   const saveVillage = async () => {
-    if (!newVillageName.trim() || !user) return;
-    await addVillage(user.uid, newVillageName.trim(), String(day), String(shift));
-    closeAddModal();
-    await reload();
+    if (!newVillageName.trim() || !user || addSaving) return;
+    setAddSaving(true);
+    try {
+      await addVillage(user.uid, newVillageName.trim(), String(day), String(shift));
+      closeAddModal();
+      await reload({ fresh: true });
+    } catch (error: any) {
+      Alert.alert(t("error"), error?.message || "Failed to add village");
+    } finally {
+      setAddSaving(false);
+    }
   };
 
   const requestDeleteFromMoveModal = () => {
@@ -191,11 +233,18 @@ export default function VillageListScreen() {
   };
 
   const confirmDelete = async () => {
-    if (!villageToDelete) return;
-    await deleteVillage(villageToDelete.id);
-    setDeleteConfirmVisible(false);
-    setVillageToDelete(null);
-    await reload();
+    if (!villageToDelete || deleteSaving) return;
+    setDeleteSaving(true);
+    try {
+      await deleteVillage(villageToDelete.id);
+      setDeleteConfirmVisible(false);
+      setVillageToDelete(null);
+      await reload({ fresh: true });
+    } catch (error: any) {
+      Alert.alert(t("error"), error?.message || "Failed to delete village");
+    } finally {
+      setDeleteSaving(false);
+    }
   };
 
   const cancelDelete = () => {
@@ -221,10 +270,10 @@ export default function VillageListScreen() {
             <View style={styles.loadingContainer}>
               <Text style={[styles.loadingText, { color: colors.text }]}>{t("loading")}</Text>
             </View>
-          ) : loadError ? (
+          ) : loadError && !hasVillageSnapshot ? (
             <View style={styles.loadingContainer}>
               <Text style={[styles.loadErrorText, { color: colors.text }]}>
-                Villages could not be loaded. Check your internet connection and try again.
+                {loadError}
               </Text>
               <Pressable onPress={() => reload({ fresh: true })} accessibilityRole="button">
                 <Text style={[styles.retryText, { color: colors.primary }]}>Try again</Text>
@@ -232,6 +281,16 @@ export default function VillageListScreen() {
             </View>
           ) : (
             <>
+              {!!loadError && hasVillageSnapshot && (
+                <View accessibilityRole="text" style={{ paddingHorizontal: 12, paddingVertical: 8, marginBottom: 8, borderRadius: 10, backgroundColor: colors.backgroundSecondary }}>
+                  <Text style={{ color: colors.textSecondary, fontSize: 12 }}>
+                    Cached village data · {loadError} <Text onPress={() => reload({ fresh: true })} style={{ color: colors.primary, fontWeight: "700" }}>Try again</Text>
+                  </Text>
+                </View>
+              )}
+              {!loadError && isUpdating && hasVillageSnapshot && (
+                <Text accessibilityRole="text" style={{ color: colors.textSecondary, fontSize: 12, paddingHorizontal: 4, paddingBottom: 8 }}>Updating village data…</Text>
+              )}
               {/* Stat cards */}
               <View style={styles.statsContainer}>
                 <View style={styles.statCard}>
@@ -342,9 +401,9 @@ export default function VillageListScreen() {
             <Pressable
               style={[styles.moveSaveBtn, { backgroundColor: colors.primary }, !newVillageName.trim() && styles.moveSaveBtnDisabled]}
               onPress={saveVillage}
-              disabled={!newVillageName.trim()}
+              disabled={!newVillageName.trim() || addSaving}
             >
-              <Text style={[styles.moveSaveText, { color: colors.white }]}>{t("add")}</Text>
+              <Text style={[styles.moveSaveText, { color: colors.white }]}>{addSaving ? "Saving…" : t("add")}</Text>
             </Pressable>
 
             <Pressable style={styles.moveCancelBtn} onPress={closeAddModal}>
@@ -494,8 +553,8 @@ export default function VillageListScreen() {
               <Pressable style={[styles.cancelBtn, { backgroundColor: colors.border }]} onPress={cancelDelete}>
                 <Text style={[styles.cancelBtnText, { color: colors.textSecondary }]}>{t("cancel")}</Text>
               </Pressable>
-              <Pressable style={[styles.deleteBtn, { backgroundColor: '#ff4444' }]} onPress={confirmDelete}>
-                <Text style={[styles.deleteBtnText, { color: colors.white }]}>{t("delete")}</Text>
+              <Pressable style={[styles.deleteBtn, { backgroundColor: '#ff4444' }, deleteSaving && styles.moveSaveBtnDisabled]} onPress={confirmDelete} disabled={deleteSaving}>
+                <Text style={[styles.deleteBtnText, { color: colors.white }]}>{deleteSaving ? "Deleting…" : t("delete")}</Text>
               </Pressable>
             </View>
           </View>

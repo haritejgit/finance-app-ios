@@ -37,6 +37,7 @@ import { assertNoConflictingActiveLoan, selectLoanForCustomer } from "./loan-sel
 import { assertRenewalRevision } from "./renewal-workflow";
 import { filterCustomersWithVillage } from "./utils";
 import { reportAppError } from "./error-logging";
+import { isRetryableVillageError, type VillageLoadFailure } from "./village-errors";
 
 const coll = {
   villages: collection(db, "villages"),
@@ -161,7 +162,21 @@ function id() {
   return Math.random().toString(36).slice(2) + Date.now().toString(36);
 }
 
-export async function getVillages(userId: string, useCache = true) {
+/** Read the Firestore local cache without waiting for a network request. */
+export async function getVillagesFromCache(userId: string): Promise<Village[] | null> {
+  const q = query(coll.villages, where("userId", "==", userId));
+  try {
+    const snap = await getDocsFromCache(q);
+    const villages = snap.docs.map((d) => ({ ...(d.data() as Village), id: d.id }));
+    setCache(getCacheKey(userId, "villages"), villages);
+    return villages;
+  } catch {
+    // No matching local documents is expected on first use or after browser storage eviction.
+    return null;
+  }
+}
+
+export async function getVillages(userId: string, useCache = true, onRefreshError?: (error: unknown) => void) {
   const cacheKey = getCacheKey(userId, "villages");
   if (useCache) {
     const cached = getCached<Village[]>(cacheKey);
@@ -170,30 +185,55 @@ export async function getVillages(userId: string, useCache = true) {
   const q = query(coll.villages, where("userId", "==", userId));
   // Read IndexedDB first so a temporary mobile connection problem does not
   // leave the village screen waiting for Firestore's much longer retry window.
-  let localVillages: Village[] | null = null;
-  try {
-    const localSnap = await getDocsFromCache(q);
-    localVillages = localSnap.docs.map((d) => ({ ...(d.data() as Village), id: d.id }));
-    setCache(cacheKey, localVillages);
-  } catch {
-    // A first visit may not have any matching documents in the local cache.
-  }
+  const localVillages = await getVillagesFromCache(userId);
 
   try {
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    const snap = await Promise.race([
-      getDocsFromServer(q),
-      new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => reject(new Error("Village refresh timed out")), 10000);
-      }),
-    ]).finally(() => {
-      if (timeout) clearTimeout(timeout);
-    });
+    let snap;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        snap = await Promise.race([
+          getDocsFromServer(q),
+          new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => {
+              const error = new Error("Village refresh timed out") as VillageLoadFailure;
+              error.code = "village-timeout";
+              reject(error);
+            }, 12000);
+          }),
+        ]).finally(() => {
+          if (timeout) clearTimeout(timeout);
+        });
+        break;
+      } catch (error) {
+        lastError = error;
+        const code = String((error as VillageLoadFailure | null)?.code ?? "").replace(/^firestore\//, "");
+        if (code === "unauthenticated" && auth.currentUser?.uid === userId) {
+          try {
+            await auth.currentUser.getIdToken(true);
+            continue;
+          } catch (refreshError) {
+            lastError = refreshError;
+          }
+        }
+        if (!isRetryableVillageError(error) || attempt === 2) throw lastError;
+        await new Promise((resolve) => setTimeout(resolve, 300 * (2 ** attempt)));
+      }
+    }
+    if (!snap) throw lastError ?? new Error("Village request failed without a response");
     const villages = snap.docs.map((d) => ({ ...(d.data() as Village), id: d.id }));
     setCache(cacheKey, villages);
     return villages;
   } catch (error) {
-    if (localVillages) return localVillages;
+    const code = String((error as VillageLoadFailure | null)?.code ?? "unknown");
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[Villages] Firestore request failed (code=${code}): ${message}`, error);
+    reportAppError(error, `village-load-${code}`);
+    if (localVillages) {
+      onRefreshError?.(error);
+      return localVillages;
+    }
     throw error;
   }
 }
