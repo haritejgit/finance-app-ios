@@ -30,7 +30,7 @@ import { deleteApp, initializeApp } from "firebase/app";
 import { createUserWithEmailAndPassword, getAuth, initializeAuth, inMemoryPersistence, signOut as secondarySignOut } from "firebase/auth";
 import { firebaseConfig } from "./firebase-config";
 import { BlockedAadhaar, Customer, Expense, Investment, Loan, Payment, PaymentMode, UserProfile, Village, VillageHistorySegment } from "./types";
-import { endOfDay, getLoanDistributedAmount, getLoanPrincipalAmount, isRealCollectionPayment, loanWeekNumber, money, startOfDay, toMillis, weekStart } from "./business-logic";
+import { endOfDay, getLoanDistributedAmount, getLoanPrincipalAmount, getRenewalCashMovement, isCashCollectionPayment, isRealCollectionPayment, loanWeekNumber, money, startOfDay, toMillis, weekStart } from "./business-logic";
 import { calculateProcessingFee } from "./processing-fee";
 import { validateInvestmentPlan, type InvestmentPlan } from "./investment-planning";
 import { assertNoConflictingActiveLoan, selectLoanForCustomer } from "./loan-selection";
@@ -1774,12 +1774,22 @@ export async function getCollectionToday(userId: string) {
   start.setHours(0, 0, 0, 0);
   const end = new Date(start);
   end.setHours(23, 59, 59, 999);
-  const q = query(coll.payments, where("userId", "==", userId));
-  const snap = await getDocs(q);
-  return snap.docs
-    .map((d) => d.data() as Payment)
-    .filter((p) => isRealCollectionPayment(p) && p.paymentDate >= start.getTime() && p.paymentDate <= end.getTime())
-    .reduce((sum, p) => sum + p.amountPaid, 0);
+  const [paymentsSnap, loansSnap] = await Promise.all([
+    getDocs(query(coll.payments, where("userId", "==", userId))),
+    getDocs(query(coll.loans, where("userId", "==", userId), where("startDate", ">=", start.getTime()), where("startDate", "<=", end.getTime()))),
+  ]);
+  const payments = paymentsSnap.docs.map((d) => d.data() as Payment);
+  const cashReceived = payments
+    .filter((payment) => isCashCollectionPayment(payment) && payment.paymentDate >= start.getTime() && payment.paymentDate <= end.getTime())
+    .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
+  const rolloverOffset = payments
+    .filter((payment) => (payment.paymentType ?? (payment as any).payment_type ?? (payment as any).type) === "RENEWAL_CLOSURE"
+      && payment.paymentDate >= start.getTime() && payment.paymentDate <= end.getTime())
+    .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
+  const grossDisbursed = loansSnap.docs
+    .map((d) => d.data() as Loan)
+    .reduce((sum, loan) => sum + getLoanDistributedAmount(loan as any), 0);
+  return cashReceived + getRenewalCashMovement(grossDisbursed, rolloverOffset).collected;
 }
 
 function getWeekKey(date: Date): string {
@@ -1839,8 +1849,8 @@ function mapPaymentDoc(
     paymentDate: millis,
     customerId: d.customerId ?? d.customer_id ?? customerIdByLoanId?.get(loanId),
     loanId,
-    paymentType: d.paymentType ?? d.type,
-    paymentMode: d.paymentMode ?? (d.type === "PHONE" ? "PHONE" : "CASH"),
+    paymentType: d.paymentType ?? d.payment_type ?? d.type,
+    paymentMode: d.paymentMode ?? d.payment_mode ?? (d.type === "PHONE" ? "PHONE" : "CASH"),
     type: d.type,
   };
 }
@@ -1903,7 +1913,7 @@ export async function getAccountSummaryForRange(
       return (
         ts >= startMs &&
         ts <= endMs &&
-        isRealCollectionPayment(payment) &&
+        isCashCollectionPayment(payment) &&
         !!payment.customerId &&
         customerById.has(payment.customerId)
       );
@@ -2020,8 +2030,22 @@ export async function getAccountOpeningBalanceForDate(
       return (
         ts >= startLimit &&
         ts <= previousDayEnd &&
-        isRealCollectionPayment(payment) &&
+        isCashCollectionPayment(payment) &&
         payment.customerId &&
+        customerById.has(payment.customerId)
+      );
+    })
+    .reduce((sum, payment) => sum + money(payment.amountPaid ?? payment.amount), 0);
+
+  const sumRollovers = paymentsSnap.docs
+    .map((docSnap) => mapPaymentDoc(docSnap, customerIdByLoanId))
+    .filter((payment) => {
+      const ts = toMillis(payment.paymentDate ?? payment.date);
+      return (
+        ts >= startLimit &&
+        ts <= previousDayEnd &&
+        payment.paymentType === "RENEWAL_CLOSURE" &&
+        !!payment.customerId &&
         customerById.has(payment.customerId)
       );
     })
@@ -2045,7 +2069,7 @@ export async function getAccountOpeningBalanceForDate(
     .filter((expense) => expense.date >= startLimit && expense.date <= previousDayEnd)
     .reduce((sum, expense) => sum + money(expense.amount), 0);
 
-  return startBalance + sumInvs + sumColls - sumLoans - sumExps;
+  return startBalance + sumInvs + sumColls + sumRollovers - sumLoans - sumExps;
 }
 
 /** All payments between two timestamps (inclusive), without the 1500-doc snapshot cap. */
@@ -2180,7 +2204,7 @@ export const getWeeklyChartData = async (userId?: string, villageId?: string): P
       amount: money(d.amountPaid ?? d.amount_paid ?? d.amount),
       date: new Date(millis),
       customerId: d.customerId ?? d.customer_id ?? customerIdByLoanId.get(d.loanId ?? d.loan_id),
-      paymentType: d.paymentType ?? d.type,
+      paymentType: d.paymentType ?? d.payment_type ?? d.type,
     };
   }).filter((payment) => {
     if (payment.date.getTime() < twelveWeeksAgoMs) return false;
@@ -2188,27 +2212,38 @@ export const getWeeklyChartData = async (userId?: string, villageId?: string): P
     return true;
   });
 
-  const weekMap: Record<string, { collected: number; distributed: number; date: Date }> = {};
+  const weekMap: Record<string, { collected: number; distributed: number; rolloverOffset: number; date: Date }> = {};
 
-  paymentsRaw.filter(isRealCollectionPayment).forEach((payment) => {
+  paymentsRaw.filter(isCashCollectionPayment).forEach((payment) => {
     const key = getWeekKey(payment.date);
-    if (!weekMap[key]) weekMap[key] = { collected: 0, distributed: 0, date: payment.date };
+    if (!weekMap[key]) weekMap[key] = { collected: 0, distributed: 0, rolloverOffset: 0, date: payment.date };
     weekMap[key].collected += payment.amount;
   });
 
+  paymentsRaw
+    .filter((payment) => payment.paymentType === "RENEWAL_CLOSURE")
+    .forEach((payment) => {
+      const key = getWeekKey(payment.date);
+      if (!weekMap[key]) weekMap[key] = { collected: 0, distributed: 0, rolloverOffset: 0, date: payment.date };
+      weekMap[key].rolloverOffset += payment.amount;
+    });
+
   loansRaw.forEach((loan) => {
     const key = getWeekKey(loan.date);
-    if (!weekMap[key]) weekMap[key] = { collected: 0, distributed: 0, date: loan.date };
+    if (!weekMap[key]) weekMap[key] = { collected: 0, distributed: 0, rolloverOffset: 0, date: loan.date };
     weekMap[key].distributed += loan.amount;
   });
 
   return Object.entries(weekMap)
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([, value]) => ({
-      weekLabel: value.date.toLocaleDateString("en-IN", { day: "numeric", month: "short" }),
-      collected: value.collected,
-      distributed: value.distributed,
-    }));
+    .map(([, value]) => {
+      const renewalMovement = getRenewalCashMovement(value.distributed, value.rolloverOffset);
+      return {
+        weekLabel: value.date.toLocaleDateString("en-IN", { day: "numeric", month: "short" }),
+        collected: value.collected + renewalMovement.collected,
+        distributed: renewalMovement.distributed,
+      };
+    });
 };
 
 export async function getTodayDashboardStats(userId: string) {
@@ -2238,7 +2273,7 @@ export async function getTodayDashboardStats(userId: string) {
     .filter((loan) => activeCustomerIds.has(loan.customerId));
   todayLoans.forEach((loan) => activeLoanCustomerById.set(loan.id, loan.customerId));
 
-  const collectionToday = paymentsSnap.docs
+  const todayPayments = paymentsSnap.docs
     .map((d) => {
       const payment = d.data() as any;
       return {
@@ -2252,19 +2287,26 @@ export async function getTodayDashboardStats(userId: string) {
       return (
         payment.paymentDate >= startMs &&
         payment.paymentDate <= endMs &&
-        payment.payment.paymentType !== "DUE" &&
-        payment.payment.type !== "DUE" &&
-        isRealCollectionPayment(payment.payment) &&
         !!payment.customerId &&
         activeCustomerIds.has(payment.customerId)
       );
-    })
+    });
+
+  const cashReceivedToday = todayPayments
+    .filter((payment) => isCashCollectionPayment(payment.payment))
+    .reduce((sum, payment) => sum + payment.amount, 0);
+  const rolloverOffsetToday = todayPayments
+    .filter((payment) => (payment.payment.paymentType ?? payment.payment.payment_type ?? payment.payment.type) === "RENEWAL_CLOSURE")
     .reduce((sum, payment) => sum + payment.amount, 0);
 
-  const distributedToday = todayLoans
+  const grossDistributedToday = todayLoans
     .reduce((sum, loan) => sum + getLoanDistributedAmount(loan), 0);
+  const renewalMovement = getRenewalCashMovement(grossDistributedToday, rolloverOffsetToday);
 
-  return { collectionToday, distributedToday };
+  return {
+    collectionToday: cashReceivedToday + renewalMovement.collected,
+    distributedToday: renewalMovement.distributed,
+  };
 }
 
 export const getAllTimeTotals = async (userId?: string): Promise<{ distributed: number; collected: number }> => {
@@ -2272,9 +2314,14 @@ export const getAllTimeTotals = async (userId?: string): Promise<{ distributed: 
     getAllPaymentsEver(userId),
     getAllLoansEver(userId),
   ]);
+  const grossDistributed = loans.reduce((sum, loan) => sum + loan.amount, 0);
+  const rolloverOffset = payments
+    .filter((payment) => (payment.paymentType ?? (payment as any).type) === "RENEWAL_CLOSURE")
+    .reduce((sum, payment) => sum + payment.amount, 0);
+  const renewalMovement = getRenewalCashMovement(grossDistributed, rolloverOffset);
   return {
-    distributed: loans.reduce((sum, loan) => sum + loan.amount, 0),
-    collected: payments.filter(isRealCollectionPayment).reduce((sum, payment) => sum + payment.amount, 0),
+    distributed: renewalMovement.distributed,
+    collected: payments.filter(isCashCollectionPayment).reduce((sum, payment) => sum + payment.amount, 0) + renewalMovement.collected,
   };
 };
 

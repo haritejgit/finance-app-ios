@@ -15,7 +15,7 @@ import Icon from "../../src/Icon";
 import { Customer, Loan, Payment, Village } from "../../src/types";
 import { createBackupSnapshot, makeBackupFilename, parseBackupSnapshot, restoreBackupSnapshot } from "../../src/backup";
 import { downloadTextFile } from "../../src/exports";
-import { toMillis, money, startOfDay, isRealCollectionPayment, getLoanDistributedAmount, weekStart, formatLoanDisbursementWeekCell } from "../../src/business-logic";
+import { toMillis, money, startOfDay, getRenewalCashMovement, isCashCollectionPayment, isRealCollectionPayment, getLoanDistributedAmount, weekStart, formatLoanDisbursementWeekCell } from "../../src/business-logic";
 import { getRecordedNetDisbursement } from "../../src/processing-fee";
 import { useLanguage } from "../../src/language-context";
 import { createNestedAuthUser, updateNestedAccountStatus, deleteNestedAccount, reconcileNestedTransactions } from "../../src/repository";
@@ -435,13 +435,16 @@ export default function SettingsScreen() {
 
                   const closureTxn = weekTxns.find(t => t.type === "RENEWAL_CLOSURE");
                   const closureAmount = closureTxn ? (closureTxn.amount || 0) : 0;
+                  // Report only the external net cash advanced on a renewal.
+                  weeklyDisbursed[weekIndex] -= closureAmount;
                   const otherPaymentsSum = weekTxns
                     .filter((t) => (!closureTxn || t.id !== closureTxn.id) && t.type === "payment")
                     .reduce((sum, t) => sum + (t.amount || 0), 0);
-                  const totalCollectedThisWeek = closureAmount + otherPaymentsSum;
+                  const totalSettledThisWeek = closureAmount + otherPaymentsSum;
 
-                  if (totalCollectedThisWeek > 0) {
-                    weeklyCollected[weekIndex] += totalCollectedThisWeek;
+                  if (totalSettledThisWeek > 0) {
+                    // The closure clears an old loan internally; only the other payments are cash received.
+                    weeklyCollected[weekIndex] += otherPaymentsSum;
                     row.push(
                       formatLoanDisbursementWeekCell({
                         renewalClosureAmount: closureAmount,
@@ -475,6 +478,12 @@ export default function SettingsScreen() {
               });
               sheetData.push(row);
             });
+          });
+
+          weekDates.forEach((_, index) => {
+            const rolloverMovement = getRenewalCashMovement(weeklyDisbursed[index], 0);
+            weeklyCollected[index] += rolloverMovement.collected;
+            weeklyDisbursed[index] = rolloverMovement.distributed;
           });
 
           sheetData.push([]);
@@ -763,6 +772,11 @@ export default function SettingsScreen() {
                     weeklyDisbursed[weekIndex] += getLoanDistributedAmount(l);
                   });
 
+                  const rolloverSettlementOffset = weekPayments
+                    .filter((payment) => payment.paymentType === "RENEWAL_CLOSURE" || (payment as any).type === "RENEWAL_CLOSURE")
+                    .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
+                  weeklyDisbursed[weekIndex] -= rolloverSettlementOffset;
+
                   const newLoanIds = new Set(loansStartingThisWeek.map((loan) => loan.id));
 
                   // All payments made towards the previous/old loan(s) in this week
@@ -794,7 +808,9 @@ export default function SettingsScreen() {
                   const totalPaidThisWeek = oldLoanPaidThisWeek + newLoanPaidThisWeek;
 
                   if (totalPaidThisWeek > 0) {
-                    weeklyCollected[weekIndex] += totalPaidThisWeek;
+                    weeklyCollected[weekIndex] += weekPayments
+                      .filter(isCashCollectionPayment)
+                      .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
                     row.push(
                       formatLoanDisbursementWeekCell({
                         renewalClosureAmount: oldLoanPaidThisWeek,
@@ -813,7 +829,9 @@ export default function SettingsScreen() {
                   .filter((payment) => isRealCollectionPayment(payment))
                   .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
                 if (regularPayment > 0) {
-                  weeklyCollected[weekIndex] += regularPayment;
+                  weeklyCollected[weekIndex] += weekPayments
+                    .filter(isCashCollectionPayment)
+                    .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
                   row.push(regularPayment);
                   setStyle(rowIndex, colIndex, standardStyle);
                 } else if (weekPayments.some((payment) => payment.paymentType === "DUE")) {
@@ -826,6 +844,12 @@ export default function SettingsScreen() {
               });
               sheetData.push(row);
             });
+          });
+
+          weekDates.forEach((_, index) => {
+            const rolloverMovement = getRenewalCashMovement(weeklyDisbursed[index], 0);
+            weeklyCollected[index] += rolloverMovement.collected;
+            weeklyDisbursed[index] = rolloverMovement.distributed;
           });
 
           sheetData.push([]);

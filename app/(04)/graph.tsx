@@ -18,6 +18,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useAuth } from "../../src/auth-context";
 import { AnimatedScreen } from "../../src/components/AnimatedScreen";
+import { WithdrawalPlanner } from "../../src/components/WithdrawalPlanner";
 import {
   getDashboardAnalytics,
   subscribeDashboardAnalytics,
@@ -497,8 +498,10 @@ export default function GraphScreen() {
   }, [user]);
 
   const recoveryRate = useMemo(() => {
-    if (!analytics || analytics.totals.distributedThisMonth <= 0) return 0;
-    return (analytics.totals.monthlyRevenue / analytics.totals.distributedThisMonth) * 100;
+    if (!analytics) return 0;
+    const cashDisbursedThisMonth = analytics.totals.distributedThisMonth;
+    if (cashDisbursedThisMonth <= 0) return 0;
+    return (analytics.totals.monthlyRevenue / cashDisbursedThisMonth) * 100;
   }, [analytics]);
 
   const netPosition = useMemo(() => {
@@ -643,6 +646,14 @@ export default function GraphScreen() {
                 />
               )}
 
+              {userProfile?.role === "owner" && user ? (
+                <WithdrawalPlanner
+                  userId={user.uid}
+                  data={analytics?.withdrawalPlannerData}
+                  requiresAllVillages={selectedVillageId !== "ALL"}
+                />
+              ) : null}
+
               <PeriodSelector value={period} onChange={setPeriod} />
 
               {/* Lifetime Grid — 5 cards: Distributed, Collected, Invested, Expenses, Net */}
@@ -678,7 +689,7 @@ export default function GraphScreen() {
                 <LifetimeCard
                   label="Lifetime Net"
                   value={formatIndianCurrency(lifetimeNet)}
-                  sub="All income minus all outflow"
+                  sub="Actual cash received less external lending and costs"
                   icon={lifetimeNet >= 0 ? "trending-up" : "trending-down"}
                   tone={lifetimeNet >= 0 ? Colors.lightSeaGreen : Colors.danger}
                 />

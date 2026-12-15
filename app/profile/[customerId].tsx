@@ -67,6 +67,7 @@ import { useTheme } from "../../src/theme-context";
 import { colors } from "../../src/theme";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { money, toMillis, weekStart } from "../../src/business-logic";
+import { calculateLoanOverdue } from "../../src/overdue-calculation";
 import { calculateNetDisbursement, calculateProcessingFee, getRecordedNetDisbursement } from "../../src/processing-fee";
 import { acquireRenewalSubmitLock, isRenewalContextReady, runWithRenewalSubmitLock, shouldOpenPendingRenewal } from "../../src/renewal-workflow";
 import { isValidCustomRecommendation, nextRecommendationTap } from "../../src/smart-recommendation";
@@ -1081,55 +1082,28 @@ export default function ProfileScreen() {
     }
     const normalized = digits.length === 10 ? `91${digits}` : digits;
     const weeklyAmount = getSuggestedPaymentAmount(localLoan as Loan ?? undefined);
-    
-    const totalPaid = payments
-      .filter((p) => p.paymentType === "REGULAR")
-      .reduce((sum, p) => sum + Number(p.amountPaid || 0), 0);
-      
-    const reminderMsg = `Hi ${customer.name}, this is a payment reminder. Please pay this week's amount Rs.${Math.round(weeklyAmount).toLocaleString("en-IN")} ASAP.`;
-    
-    const disbursed = localLoan ? getRecordedNetDisbursement(localLoan) : 0;
-    const statementMsg = `*Karthikeya Finance - Account Statement* 📖\n` +
-      `------------------------------------\n` +
-      `*Customer:* ${customer.name}\n` +
-      `*Book No:* ${customer.numericalId}\n` +
-      `*Aadhar:* ${customer.aadhar || "-"}\n` +
-      `*Principal:* Rs. ${Math.round(loan?.principalAmount ?? 0).toLocaleString("en-IN")}\n` +
-      `*Disbursed Cash:* Rs. ${Math.round(disbursed).toLocaleString("en-IN")}\n` +
-      `*Total Paid:* Rs. ${Math.round(totalPaid).toLocaleString("en-IN")}\n` +
-      `*Outstanding Balance:* Rs. ${Math.round(loan?.balanceAmount ?? 0).toLocaleString("en-IN")}\n` +
-      `*Credit Score:* ${creditSummary.score} (${creditSummary.band})\n` +
-      `------------------------------------\n` +
-      `Status: ${loan?.status || "NO ACTIVE LOAN"}\n` +
-      `Thank you! 🙏`;
+    const overdue = localLoan
+      ? calculateLoanOverdue(localLoan as Loan & Record<string, any>, payments as any[], Date.now())
+      : { dueCount: 0, dueAmount: 0 };
+    const dueLine = overdue.dueCount > 0
+      ? `You have ${overdue.dueCount} pending weekly due${overdue.dueCount === 1 ? "" : "s"} totaling Rs.${Math.round(overdue.dueAmount).toLocaleString("en-IN")}. `
+      : "There are no pending weekly dues on record. ";
+    const message = `Hi ${customer.name}, this is a payment reminder. ${dueLine}This week's amount is Rs.${Math.round(weeklyAmount).toLocaleString("en-IN")}. Total outstanding balance: Rs.${Math.round(localLoan?.balanceAmount ?? 0).toLocaleString("en-IN")}.`;
+    Linking.openURL(`https://wa.me/${normalized}?text=${encodeURIComponent(message)}`).catch(() => {
+      Alert.alert("WhatsApp unavailable", "Could not open WhatsApp reminder.");
+    });
+  }, [customer, localLoan, payments]);
 
+  const askToSendWhatsAppReminder = useCallback(() => {
     Alert.alert(
-      "Share Options",
-      "Choose what you want to share with this customer:",
+      "Send WhatsApp reminder?",
+      "Open WhatsApp with this customer's pending dues and weekly payment amount?",
       [
-        {
-          text: "Send Payment Reminder",
-          onPress: () => {
-            Linking.openURL(`https://wa.me/${normalized}?text=${encodeURIComponent(reminderMsg)}`).catch(() => {
-              Alert.alert("WhatsApp unavailable", "Could not open WhatsApp.");
-            });
-          }
-        },
-        {
-          text: "Send Passbook Statement",
-          onPress: () => {
-            Linking.openURL(`https://wa.me/${normalized}?text=${encodeURIComponent(statementMsg)}`).catch(() => {
-              Alert.alert("WhatsApp unavailable", "Could not open WhatsApp.");
-            });
-          }
-        },
-        {
-          text: "Cancel",
-          style: "cancel"
-        }
+        { text: "Cancel", style: "cancel" },
+        { text: "Send reminder", onPress: sendWhatsAppReminder },
       ]
     );
-  }, [customer, loan, payments, creditSummary]);
+  }, [sendWhatsAppReminder]);
 
   const sharePaymentReceipt = useCallback((payment: any) => {
     if (!customer) return;
@@ -1627,7 +1601,14 @@ export default function ProfileScreen() {
                 </View>
                 <View style={styles.profileTitleBlock}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
-                    <Text style={styles.headerName} numberOfLines={2}>{customerDisplayName}</Text>
+                    <Pressable
+                      accessibilityLabel={`Long press to send a WhatsApp reminder to ${customerDisplayName}`}
+                      onPress={() => undefined}
+                      onLongPress={askToSendWhatsAppReminder}
+                      delayLongPress={400}
+                    >
+                      <Text style={styles.headerName} numberOfLines={2}>{customerDisplayName}</Text>
+                    </Pressable>
                     {customerPhotos.length > 0 ? <Icon name="checkmark-circle" size={17} color="#69D391" /> : null}
                   </View>
                   <Text style={styles.headerMeta} numberOfLines={1}>
@@ -1656,6 +1637,15 @@ export default function ProfileScreen() {
                   <Text style={styles.headerText}>{fullAadhaar}</Text>
                 </View>
               </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="WhatsApp Reminder"
+                style={styles.whatsappReminderAction}
+                onPress={askToSendWhatsAppReminder}
+              >
+                <Icon name="logo-whatsapp" size={17} color="#1E7A4C" />
+                <Text style={styles.whatsappReminderActionText}>WhatsApp Reminder</Text>
+              </Pressable>
             </View>
 
             {/* Stats Cards */}
@@ -3296,6 +3286,8 @@ const styles = StyleSheet.create({
   headerInfoRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   headerIcon: { fontSize: 14, width: 20 },
   headerText: { color: "#C4D2E2", fontSize: 12.5, fontWeight: "700" },
+  whatsappReminderAction: { minHeight: 42, alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 10, backgroundColor: "#E4F3EA", paddingHorizontal: 12, paddingVertical: 9 },
+  whatsappReminderActionText: { color: "#1E7A4C", fontSize: 12, fontWeight: "900" },
   phoneLink: { color: "#C4D2E2", textDecorationLine: "underline" },
   
   // Stats Row Styles

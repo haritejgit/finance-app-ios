@@ -26,7 +26,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../../src/firebase';
-import { getLoanDistributedAmount, getLoanPrincipalAmount, isRealCollectionPayment, toMillis, startOfDay, formatLoanDisbursementWeekCell } from "../../src/business-logic";
+import { getLoanDistributedAmount, getLoanPrincipalAmount, getRenewalCashMovement, isCashCollectionPayment, isRealCollectionPayment, toMillis, startOfDay, formatLoanDisbursementWeekCell } from "../../src/business-logic";
 import { selectCurrentCustomerIds } from "../../src/customer-number-assignments";
 
 // Lazy load heavy XLSX library
@@ -905,7 +905,7 @@ interface Payment {
           const shiftPayments = payments.filter((payment) => {
             const paymentDate = toMillis(payment.paymentDate);
             if (paymentDate < from || paymentDate > to) return false;
-            if (!isRealCollectionPayment(payment)) return false;
+            if (!isCashCollectionPayment(payment)) return false;
 
             const customerId = payment.customerId ?? loanCustomerById.get(payment.loanId);
             if (!customerId) return false;
@@ -917,6 +917,20 @@ interface Payment {
             const schedule = getVillageScheduleAtTime(village, paymentDate);
             return schedule && schedule.dayOfWeek === dayName && schedule.shift === shiftName;
           });
+
+          const shiftRolloverOffset = payments
+            .filter((payment) => {
+              if (payment.paymentType !== "RENEWAL_CLOSURE" && (payment as any).type !== "RENEWAL_CLOSURE") return false;
+              const paymentDate = toMillis(payment.paymentDate);
+              if (paymentDate < from || paymentDate > to) return false;
+              const customerId = payment.customerId ?? loanCustomerById.get(payment.loanId);
+              const customer = customers.find((c) => c.id === customerId);
+              const village = customer ? villages.find((v) => v.id === customer.villageId) : undefined;
+              if (!village) return false;
+              const schedule = getVillageScheduleAtTime(village, paymentDate);
+              return schedule && schedule.dayOfWeek === dayName && schedule.shift === shiftName;
+            })
+            .reduce((sum, payment) => sum + Number(payment.amountPaid ?? 0), 0);
 
           const shiftLoans = loans.filter((loan) => {
             const loanDate = toMillis(loan.startDate);
@@ -933,10 +947,15 @@ interface Payment {
           });
 
           // Calculate collected amount (excluding DUE payments)
-          const collected = shiftPayments.reduce((sum, p) => sum + Number(p.amountPaid ?? 0), 0);
+          const cashReceived = shiftPayments.reduce((sum, p) => sum + Number(p.amountPaid ?? 0), 0);
           
           // Calculate distributed amount (loans disbursed in date range)
-          const distributed = shiftLoans.reduce((sum, l) => sum + getLoanDistributedAmount(l as any), 0);
+          const renewalMovement = getRenewalCashMovement(
+            shiftLoans.reduce((sum, l) => sum + getLoanDistributedAmount(l as any), 0),
+            shiftRolloverOffset
+          );
+          const collected = cashReceived + renewalMovement.collected;
+          const distributed = renewalMovement.distributed;
           
           totalCollected += collected;
           totalDistributed += distributed;
@@ -1016,7 +1035,7 @@ interface Payment {
       const dayPayments = payments.filter((p) => {
         const paymentDate = toMillis(p.paymentDate);
         if (paymentDate < startMs || paymentDate > endMs) return false;
-        if (!isRealCollectionPayment(p)) return false;
+        if (!isCashCollectionPayment(p)) return false;
 
         const customerId = p.customerId ?? loanCustomerById.get(p.loanId);
         if (!customerId) return false;
@@ -1055,8 +1074,37 @@ interface Payment {
         return schedule && schedule.dayOfWeek === selectedDayName && schedule.shift === dayReportShift;
       });
 
-      const totalDistributedRaw = dayLoans.reduce((sum, loan) => sum + getLoanDistributedAmount(loan as any), 0);
-      const totalDistributed = totalDistributedRaw;
+      const dayRolloverPayments = payments
+        .filter((payment) => {
+          if (payment.paymentType !== "RENEWAL_CLOSURE" && (payment as any).type !== "RENEWAL_CLOSURE") return false;
+          const paymentDate = toMillis(payment.paymentDate);
+          if (paymentDate < startMs || paymentDate > endMs) return false;
+          const customerId = payment.customerId ?? loanCustomerById.get(payment.loanId);
+          const customer = customers.find((c) => c.id === customerId);
+          const village = customer ? villages.find((v) => v.id === customer.villageId) : undefined;
+          if (!village) return false;
+          const schedule = getVillageScheduleAtTime(village, startMs);
+          return schedule && schedule.dayOfWeek === selectedDayName && schedule.shift === dayReportShift;
+        });
+      const dayRolloverCash = dayRolloverPayments
+        .filter((payment) => payment.paymentMode === "CASH")
+        .reduce((sum, payment) => sum + Number(payment.amountPaid ?? 0), 0);
+      const dayRolloverPhone = dayRolloverPayments
+        .filter((payment) => payment.paymentMode === "PHONE")
+        .reduce((sum, payment) => sum + Number(payment.amountPaid ?? 0), 0);
+      const cashMovement = getRenewalCashMovement(
+        dayLoans.filter((loan) => (((loan as any).disbursementMode ?? (loan as any).disbursement_mode) !== "PHONE"))
+          .reduce((sum, loan) => sum + getLoanDistributedAmount(loan as any), 0),
+        dayRolloverCash
+      );
+      const phoneMovement = getRenewalCashMovement(
+        dayLoans.filter((loan) => (((loan as any).disbursementMode ?? (loan as any).disbursement_mode) === "PHONE"))
+          .reduce((sum, loan) => sum + getLoanDistributedAmount(loan as any), 0),
+        dayRolloverPhone
+      );
+      cashCollection += cashMovement.collected;
+      phoneCollection += phoneMovement.collected;
+      const totalDistributed = cashMovement.distributed + phoneMovement.distributed;
 
       const newData = {
         cashCollection,
@@ -1528,6 +1576,11 @@ interface Payment {
                   weeklyDisbursed[weekIdx] += getLoanDistributedAmount(l as any);
                 });
 
+                const renewalSettlementOffset = weekPayments
+                  .filter((payment) => payment.paymentType === "RENEWAL_CLOSURE" || (payment as any).type === "RENEWAL_CLOSURE")
+                  .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
+                weeklyDisbursed[weekIdx] -= renewalSettlementOffset;
+
                 const newLoanIds = new Set(loansStartingThisWeek.map((loan) => loan.id));
 
                 // All payments made towards the previous/old loan(s) in this week
@@ -1559,7 +1612,9 @@ interface Payment {
                 const totalPaidThisWeek = oldLoanPaidThisWeek + newLoanPaidThisWeek;
 
                 if (totalPaidThisWeek > 0) {
-                  weeklyCollected[weekIdx] += totalPaidThisWeek;
+                  weeklyCollected[weekIdx] += weekPayments
+                    .filter(isCashCollectionPayment)
+                    .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
                   row.push(
                     formatLoanDisbursementWeekCell({
                       renewalClosureAmount: oldLoanPaidThisWeek,
@@ -1579,7 +1634,9 @@ interface Payment {
                   .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
 
                 if (regularPayment > 0) {
-                  weeklyCollected[weekIdx] += regularPayment;
+                  weeklyCollected[weekIdx] += weekPayments
+                    .filter(isCashCollectionPayment)
+                    .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
                   row.push(withCarryForward(regularPayment));
                   setStyle(rowIndex, colIndex, standardStyle);
                 } else if (weekPayments.some((payment) => payment.paymentType === 'DUE')) {
@@ -1628,6 +1685,12 @@ interface Payment {
             'TOTAL DISBURSED',
             ...weeklyDisbursed,
           ]);
+
+          weekDates.forEach((_, index) => {
+            const rolloverMovement = getRenewalCashMovement(weeklyDisbursed[index], 0);
+            weeklyCollected[index] += rolloverMovement.collected;
+            weeklyDisbursed[index] = rolloverMovement.distributed;
+          });
 
           weekDates.forEach((_, index) => {
             setStyle(collectedRowIndex, 4 + index, orangeStyle);

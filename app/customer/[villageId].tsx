@@ -26,7 +26,7 @@ import { useAuth } from "../../src/auth-context";
 import { AnimatedScreen } from "../../src/components/AnimatedScreen";
 import { db } from "../../src/firebase";
 import { collection, query as firestoreQuery, where, getDocs, doc, setDoc } from "firebase/firestore";
-import { addNestedTransaction, addNestedTransactionsBatch } from "../../src/repository";
+import { addNestedTransaction, getNestedTransactionsForCustomer, getPaymentsForCustomer } from "../../src/repository";
 import { CustomerIdBadge } from "../../src/components/CustomerIdBadge";
 import { CustomerPhoneVerification, type PhoneVerificationDecision } from "../../src/components/CustomerPhoneVerification";
 import Icon from "../../src/Icon";
@@ -37,9 +37,10 @@ import { translateTelugu } from "../../src/exports";
 import { lightImpact } from "../../src/interactions";
 import { showToast } from "../../src/notify";
 import { getCachedCoordinates, LOCATION_PERMISSION_DENIED, LOCATION_TIMEOUT, requestCurrentCoordinates } from "../../src/location";
-import { addCustomerWithLoan, addPayment, addPaymentsBatch, checkAndAutoMarkDues, getActiveLoansByCustomerIds, getCustomers, getClosedCustomers, closeCustomer, reopenCustomer, getPaymentStatusesForCustomersThisWeek, getVillageById, getCustomerByAadhar, getLastRegularPaymentDatesForCustomers, isAadhaarBlocked, markDue, updateCustomer, isNumericalIdTaken, getNextNumericalId, renewLoan, saveNestedBF } from "../../src/repository";
-import { Customer, Loan, PaymentMode, Village } from "../../src/types";
-import { weekStart } from "../../src/business-logic";
+import { addCustomerWithLoan, addPayment, checkAndAutoMarkDues, getActiveLoansByCustomerIds, getCustomers, getClosedCustomers, closeCustomer, reopenCustomer, getPaymentStatusesForCustomersThisWeek, getVillageById, getCustomerByAadhar, getLastRegularPaymentDatesForCustomers, isAadhaarBlocked, markDue, updateCustomer, isNumericalIdTaken, getNextNumericalId, renewLoan, saveNestedBF } from "../../src/repository";
+import { Customer, Loan, Payment, PaymentMode, Village } from "../../src/types";
+import { toMillis, weekStart } from "../../src/business-logic";
+import { calculateLoanOverdue } from "../../src/overdue-calculation";
 import { calculateNetDisbursement, calculateProcessingFee } from "../../src/processing-fee";
 import { validateAadhaar, validateIndianPhone, validatePositiveAmount } from "../../src/validation";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
@@ -240,6 +241,7 @@ const CustomerItem = React.memo(function CustomerItem({
   onQuickPay,
   onManualPay,
   onMarkDue,
+  onWhatsAppReminder,
   onSaveCurrentLocation,
   onCloseRenew,
   onShowQr,
@@ -257,6 +259,7 @@ const CustomerItem = React.memo(function CustomerItem({
   onQuickPay: (customer: Customer, mode: PaymentMode) => void;
   onManualPay: (customer: Customer, mode: PaymentMode) => void;
   onMarkDue: (customer: Customer) => void;
+  onWhatsAppReminder: (customer: Customer) => void;
   onSaveCurrentLocation: (customer: Customer) => void;
   onCloseRenew?: (customer: Customer, loan: Loan) => void;
   onShowQr?: (customer: Customer, loan: Loan) => void;
@@ -343,6 +346,12 @@ const CustomerItem = React.memo(function CustomerItem({
     onManualPay(customer, "CASH");
   }, [customer, markActionPress, onManualPay]);
 
+  const handleCustomerNameLongPress = useCallback((e?: { stopPropagation?: () => void }) => {
+    markActionPress(e);
+    lightImpact();
+    onWhatsAppReminder(customer);
+  }, [customer, markActionPress, onWhatsAppReminder]);
+
   return (
     <Pressable
       style={[
@@ -372,9 +381,20 @@ const CustomerItem = React.memo(function CustomerItem({
 
       <View style={styles.centerCol}>
         <View style={styles.customerNameRow}>
-          <Text style={styles.cardName} numberOfLines={2}>
-            {language === "te" ? translateTelugu(customer.name) : customer.name}
-          </Text>
+          <Pressable
+            accessibilityLabel={`Long press to send a WhatsApp reminder to ${customer.name}`}
+            onPress={(e) => {
+              e.stopPropagation();
+              openCustomer(e);
+            }}
+            onLongPress={handleCustomerNameLongPress}
+            delayLongPress={450}
+            style={{ flexShrink: 1 }}
+          >
+            <Text style={styles.cardName} numberOfLines={2}>
+              {language === "te" ? translateTelugu(customer.name) : customer.name}
+            </Text>
+          </Pressable>
           {rowTone.label ? (
             <Text style={[styles.rowStatusPill, { backgroundColor: rowTone.accent, color: rowTone.badgeText }]}>
               {rowTone.label}
@@ -613,9 +633,6 @@ export default function CustomerListScreen() {
   const [manualPaymentAmount, setManualPaymentAmount] = useState("");
   const [manualPaymentMode, setManualPaymentMode] = useState<"CASH" | "PHONE">("CASH");
   const [manualPaymentError, setManualPaymentError] = useState("");
-  const [quickCollectOpen, setQuickCollectOpen] = useState(false);
-  const [quickCollectSaving, setQuickCollectSaving] = useState(false);
-  const [quickCollectValues, setQuickCollectValues] = useState<Record<string, { selected: boolean; amount: string }>>({});
   const [isLoading, setIsLoading] = useState(true);
   const [isRegistering, setIsRegistering] = useState(false);
   const flatListRef = useRef<FlatList>(null);
@@ -1179,19 +1196,6 @@ export default function CustomerListScreen() {
     );
   }, [filtered, paymentStatuses]);
 
-  const quickCollectCustomers = useMemo(
-    () => customers.filter((customer) => {
-      const loan = activeLoans[customer.id];
-      return !!loan && loan.balanceAmount > 0;
-    }),
-    [activeLoans, customers]
-  );
-
-  const selectedQuickCollectCount = useMemo(
-    () => Object.values(quickCollectValues).filter((entry) => entry.selected && Number(entry.amount) > 0).length,
-    [quickCollectValues]
-  );
-
   const activeFilterLabel = useMemo(
     () => CUSTOMER_FILTERS.find((filter) => filter.key === statusFilter)?.label ?? "All",
     [statusFilter]
@@ -1200,6 +1204,73 @@ export default function CustomerListScreen() {
   const openCustomer = useCallback((customerId: string) => {
     router.push(`/profile/${customerId}`);
   }, []);
+
+  const openWhatsAppReminder = useCallback(async (customer: Customer) => {
+    const digits = String(customer.phone ?? "").replace(/\D/g, "");
+    if (digits.length < 10) {
+      Alert.alert("Missing phone", "This customer does not have a valid phone number.");
+      return;
+    }
+    const normalized = digits.length === 10 ? `91${digits}` : digits;
+    const loan = activeLoans[customer.id];
+    let loanPayments: (Payment & Record<string, any>)[] = [];
+    try {
+      if (loan && isOwner) {
+        const ownerUid = effectiveOwnerId || user?.uid;
+        if (!ownerUid) throw new Error("Owner account is unavailable.");
+        loanPayments = await getPaymentsForCustomer(ownerUid, customer.id) as any[];
+      } else if (loan && user) {
+        const nestedPayments = await getNestedTransactionsForCustomer(user.uid, customer.id);
+        loanPayments = nestedPayments.map((transaction: any) => {
+          const transactionDate = toMillis(transaction.date ?? transaction.paymentDate);
+          const transactionType = transaction.type ?? transaction.paymentType;
+          return {
+            id: transaction.id,
+            loanId: transaction.loanId || (transactionDate >= loan.startDate ? loan.id : ""),
+            paymentDate: transactionDate,
+            amountPaid: Number(transaction.amount ?? transaction.amountPaid ?? 0),
+            weekNumber: Number(transaction.weekNumber ?? 0),
+            paymentType: transactionType === "DUE"
+              ? "DUE"
+              : transactionType === "RENEWAL_CLOSURE"
+                ? "RENEWAL_CLOSURE"
+                : "REGULAR",
+            paymentMode: String(transaction.notes ?? "").toUpperCase().includes("PHONE") ? "PHONE" : "CASH",
+          } as any;
+        });
+      }
+    } catch {
+      Alert.alert("Reminder unavailable", "Could not load the customer's payment history to calculate dues.");
+      return;
+    }
+
+    const overdue = loan
+      ? calculateLoanOverdue(loan as Loan & Record<string, any>, loanPayments, Date.now())
+      : { dueCount: 0, dueAmount: 0 };
+    const weeklyAmount = loan ? getSuggestedPaymentAmount(loan) : 0;
+    const dueText = overdue.dueCount > 0
+      ? `You have ${overdue.dueCount} pending weekly due${overdue.dueCount === 1 ? "" : "s"} totaling Rs.${Math.round(overdue.dueAmount).toLocaleString("en-IN")}. `
+      : "There are no pending weekly dues on record. ";
+    const message = `Hi ${customer.name}, this is a payment reminder. ${dueText}This week's amount is Rs.${Math.round(weeklyAmount).toLocaleString("en-IN")}. Total outstanding balance: Rs.${Math.round(loan?.balanceAmount ?? 0).toLocaleString("en-IN")}.`;
+    Linking.openURL(`https://wa.me/${normalized}?text=${encodeURIComponent(message)}`).catch(() => {
+      Alert.alert("WhatsApp unavailable", "Could not open WhatsApp reminder.");
+    });
+  }, [activeLoans, effectiveOwnerId, isOwner, user]);
+
+  const askToSendWhatsAppReminder = useCallback((customer: Customer) => {
+    const loan = activeLoans[customer.id];
+    const balanceText = loan
+      ? `Current balance: Rs.${Math.round(loan.balanceAmount).toLocaleString("en-IN")}.`
+      : "There is no active loan balance.";
+    Alert.alert(
+      "Send WhatsApp reminder?",
+      `${balanceText} WhatsApp will open with the current due count and weekly payment amount.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Send reminder", onPress: () => { void openWhatsAppReminder(customer); } },
+      ]
+    );
+  }, [activeLoans, openWhatsAppReminder]);
 
   const handleCloseCustomer = useCallback(async (customer: Customer) => {
     if (!user) return;
@@ -1348,96 +1419,6 @@ export default function CustomerListScreen() {
       await proceed();
     }
   }, [activeLoans, user, paymentStatuses, promptCloseOrRenew]);
-
-  const openQuickCollect = useCallback(() => {
-    const nextValues: Record<string, { selected: boolean; amount: string }> = {};
-    quickCollectCustomers.forEach((customer) => {
-      const loan = activeLoans[customer.id];
-      nextValues[customer.id] = {
-        selected: false,
-        amount: getSuggestedPaymentAmount(loan).toString(),
-      };
-    });
-    setQuickCollectValues(nextValues);
-    setQuickCollectOpen(true);
-  }, [activeLoans, quickCollectCustomers]);
-
-  const toggleQuickCollectAll = useCallback(() => {
-    const shouldSelect = selectedQuickCollectCount !== quickCollectCustomers.length;
-    setQuickCollectValues((current) => {
-      const next = { ...current };
-      quickCollectCustomers.forEach((customer) => {
-        const loan = activeLoans[customer.id];
-        next[customer.id] = {
-          selected: shouldSelect,
-          amount: next[customer.id]?.amount ?? getSuggestedPaymentAmount(loan).toString(),
-        };
-      });
-      return next;
-    });
-  }, [activeLoans, quickCollectCustomers, selectedQuickCollectCount]);
-
-  const confirmQuickCollect = useCallback(async () => {
-    const entries = quickCollectCustomers
-      .map((customer) => {
-        const value = quickCollectValues[customer.id];
-        const loan = activeLoans[customer.id];
-        const amountPaid = Number(value?.amount);
-        if (!value?.selected || !loan || !Number.isFinite(amountPaid) || amountPaid <= 0) return null;
-        return { loan, amountPaid: Math.min(amountPaid, loan.balanceAmount), paymentDate: Date.now(), mode: "CASH" as const };
-      })
-      .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
-    if (entries.length === 0) return;
-    // Compute which customers will reach zero balance (before API to avoid stale state)
-    const fullyPaidIds = new Set(
-      entries
-        .filter((e) => e.loan.balanceAmount - e.amountPaid <= 0)
-        .map((e) => e.loan.customerId)
-    );
-    try {
-      setQuickCollectSaving(true);
-      if (!isOwner) {
-        const nestedEntries = entries.map(e => ({
-          ownerUid: effectiveOwnerId!,
-          nestedUid: user.uid,
-          nestedEmail: user.email || "",
-          customerId: e.loan.customerId,
-          customerName: quickCollectCustomers.find(c => c.id === e.loan.customerId)?.name || "Unknown",
-          amount: e.amountPaid,
-          type: "payment",
-          date: e.paymentDate,
-          notes: `Batch pay`,
-        }));
-        await addNestedTransactionsBatch(nestedEntries);
-      } else {
-        await addPaymentsBatch(entries);
-      }
-      showToast("success", "Payments recorded", `${entries.length} payments recorded`);
-      setQuickCollectOpen(false);
-      await reload();
-      // Prompt for fully paid customers
-      if (isOwner) {
-        if (fullyPaidIds.size === 1) {
-          const id = [...fullyPaidIds][0];
-          const c = quickCollectCustomers.find((c2) => c2.id === id);
-          if (c) {
-            const loan = activeLoans[c.id];
-            if (loan) promptCloseOrRenew(c, loan);
-          }
-        } else if (fullyPaidIds.size > 1) {
-          Alert.alert(
-            'Fully Paid',
-            `${fullyPaidIds.size} customers have fully paid their loans. Use the Close or Renew button on their cards to proceed.`,
-            [{ text: 'OK' }]
-          );
-        }
-      }
-    } catch {
-      Alert.alert("Quick collect failed", "Could not record these payments. Please try again.");
-    } finally {
-      setQuickCollectSaving(false);
-    }
-  }, [activeLoans, quickCollectCustomers, quickCollectValues, reload]);
 
   const closeManualPayment = useCallback(() => {
     setManualPaymentCustomer(null);
@@ -1632,6 +1613,7 @@ export default function CustomerListScreen() {
           onQuickPay={handleQuickPay}
           onManualPay={openManualPayment}
           onMarkDue={markCustomerDue}
+          onWhatsAppReminder={askToSendWhatsAppReminder}
           onSaveCurrentLocation={isOwner ? saveCurrentLocationForCustomer : undefined}
           onCloseRenew={promptCloseOrRenew}
           onShowQr={(c, l) => {
@@ -1648,7 +1630,7 @@ export default function CustomerListScreen() {
         />
       );
     },
-    [activeLoans, lastPaymentDates, markCustomerDue, openCustomer, openDirections, openManualPayment, handleQuickPay, paymentStatuses, payingCustomerId, promptCloseOrRenew, saveCurrentLocationForCustomer, updatingLocationCustomerId, statusFilter, closedCustomerLoans, handleReopenCustomer]
+    [activeLoans, askToSendWhatsAppReminder, lastPaymentDates, markCustomerDue, openCustomer, openDirections, openManualPayment, handleQuickPay, paymentStatuses, payingCustomerId, promptCloseOrRenew, saveCurrentLocationForCustomer, updatingLocationCustomerId, statusFilter, closedCustomerLoans, handleReopenCustomer]
   );
 
   return (
@@ -1777,83 +1759,11 @@ export default function CustomerListScreen() {
             }
           />
           
-          <Pressable style={styles.quickCollectFab} onPress={openQuickCollect}>
-            <Text style={styles.quickCollectFabText}>Quick Collect</Text>
-          </Pressable>
-
           <Pressable style={styles.fab} onPress={openAddCustomer}>
             <Icon name="add" size={26} color={colors.white} />
           </Pressable>
         </View>
       </SafeAreaView>
-
-      <Modal visible={quickCollectOpen} animationType="slide" onRequestClose={() => setQuickCollectOpen(false)}>
-        <SafeAreaView style={styles.modal}>
-          <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>Quick Collect</Text>
-            <Pressable onPress={() => setQuickCollectOpen(false)} style={styles.closeBtn}>
-              <Text style={styles.closeBtnText}>x</Text>
-            </Pressable>
-          </View>
-          <View style={styles.formContainer}>
-            <Pressable style={styles.selectAllBtn} onPress={toggleQuickCollectAll}>
-              <Text style={styles.selectAllText}>
-                {selectedQuickCollectCount === quickCollectCustomers.length ? "Clear All" : "Select All"}
-              </Text>
-            </Pressable>
-            <FlatList
-              data={quickCollectCustomers}
-              keyExtractor={(item) => item.id}
-              keyboardShouldPersistTaps="handled"
-              contentContainerStyle={styles.quickCollectList}
-              renderItem={({ item }) => {
-                const value = quickCollectValues[item.id] ?? { selected: false, amount: "" };
-                const loan = activeLoans[item.id];
-                return (
-                  <View style={styles.quickCollectRow}>
-                    <Pressable
-                      style={[styles.checkbox, value.selected && styles.checkboxOn]}
-                      onPress={() =>
-                        setQuickCollectValues((current) => ({
-                          ...current,
-                          [item.id]: { selected: !value.selected, amount: value.amount || getSuggestedPaymentAmount(loan).toString() },
-                        }))
-                      }
-                    >
-                      {value.selected ? <Icon name="checkmark" size={15} color={colors.white} /> : null}
-                    </Pressable>
-                    <View style={styles.quickCollectInfo}>
-                      <Text style={styles.quickCollectName}>{language === "te" ? translateTelugu(item.name) : item.name}</Text>
-                      <Text style={styles.quickCollectMeta}>Balance Rs.{Math.round(loan?.balanceAmount ?? 0)}</Text>
-                    </View>
-                    <TextInput
-                      value={value.amount}
-                      onChangeText={(amount) =>
-                        setQuickCollectValues((current) => ({
-                          ...current,
-                          [item.id]: { selected: value.selected, amount: amount.replace(/[^\d.]/g, "") },
-                        }))
-                      }
-                      keyboardType="numeric"
-                      style={styles.quickCollectInput}
-                    />
-                  </View>
-                );
-              }}
-              ListEmptyComponent={<Text style={styles.emptyText}>No active loan payments to collect.</Text>}
-            />
-            <Pressable
-              style={[styles.save, (quickCollectSaving || selectedQuickCollectCount === 0) && styles.saveDisabled]}
-              disabled={quickCollectSaving || selectedQuickCollectCount === 0}
-              onPress={confirmQuickCollect}
-            >
-              <Text style={styles.saveTxt}>
-                {quickCollectSaving ? "Recording..." : `Record ${selectedQuickCollectCount} Payments`}
-              </Text>
-            </Pressable>
-          </View>
-        </SafeAreaView>
-      </Modal>
 
       <Modal visible={filterMenuOpen} transparent animationType="fade" onRequestClose={() => setFilterMenuOpen(false)}>
         <View style={styles.filterOverlay}>

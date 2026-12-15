@@ -1,17 +1,23 @@
 import type { Loan } from "./types";
-import { calculateNetDisbursement, getRecordedNetDisbursement } from "./processing-fee";
+import { calculateNetDisbursement, getRecordedNetDisbursement } from "./processing-fee.ts";
+import { parseSafariDateMillis } from "./safari-date.ts";
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
 export const WEEK_MS = 7 * DAY_MS;
 
 export function toMillis(value: any): number {
-  if (typeof value === "number") return value;
-  if (typeof value === "string" && /^\d+$/.test(value)) return Number(value);
-  if (value instanceof Date) return value.getTime();
-  if (typeof value?.toMillis === "function") return value.toMillis();
-  if (typeof value?.seconds === "number") return value.seconds * 1000;
-  const parsed = Date.parse(String(value ?? ""));
-  return Number.isFinite(parsed) ? parsed : 0;
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const timestamp = Number(value);
+    return Number.isFinite(timestamp) ? timestamp : 0;
+  }
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : 0;
+  if (typeof value?.toMillis === "function") {
+    const timestamp = value.toMillis();
+    return Number.isFinite(timestamp) ? timestamp : 0;
+  }
+  if (typeof value?.seconds === "number") return Number.isFinite(value.seconds) ? value.seconds * 1000 : 0;
+  return parseSafariDateMillis(value);
 }
 
 export function money(value: any): number {
@@ -75,12 +81,29 @@ export function getLoanDistributedAmount(loan?: Partial<Loan> & Record<string, a
 
 export function isRealCollectionPayment(payment?: Record<string, any> | null): boolean {
   if (!payment) return false;
-  if (payment.paymentType === "DUE" || payment.type === "DUE") {
+  const kind = payment.paymentType ?? payment.payment_type ?? payment.type ?? "REGULAR";
+  if (kind === "DUE") {
     return Number(payment.amountPaid || payment.amount_paid || 0) > 0;
   }
-  const kind = payment.paymentType ?? payment.type ?? "REGULAR";
   if (kind === "RENEWAL_CLOSURE") return true;
   return kind === "REGULAR" || kind === "CASH" || kind === "PHONE";
+}
+
+/** Cash received by the business; renewal closures settle a loan internally. */
+export function isCashCollectionPayment(payment?: Record<string, any> | null): boolean {
+  if (!payment) return false;
+  const kind = payment.paymentType ?? payment.payment_type ?? payment.type ?? "REGULAR";
+  if (kind === "RENEWAL_CLOSURE" || kind === "RENEWAL_DISBURSEMENT") return false;
+  return isRealCollectionPayment(payment);
+}
+
+/** Split a renewal's new-loan cash and old-balance settlement into actual cash movement. */
+export function getRenewalCashMovement(disbursed: number, closureSettlement: number): { collected: number; distributed: number } {
+  const netDisbursed = money(disbursed) - money(closureSettlement);
+  return {
+    collected: Math.max(0, -netDisbursed),
+    distributed: Math.max(0, netDisbursed),
+  };
 }
 
 export function loanWeekIndex(loanStartDate: number, targetDate: number): number {
@@ -107,7 +130,7 @@ export function uniqueById<T extends { id?: string }>(items: T[]): T[] {
   });
 }
 
-export { formatLoanDisbursementWeekCell } from "./excel-format";
+export { formatLoanDisbursementWeekCell } from "./excel-format.ts";
 
 
 

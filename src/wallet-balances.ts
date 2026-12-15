@@ -1,10 +1,11 @@
-import { Expense, Investment, Loan, Payment, PaymentMode, UserProfile } from "./types";
-import { getLoanDistributedAmount, isRealCollectionPayment, money, toMillis } from "./business-logic";
+import type { Expense, Investment, Loan, Payment, PaymentMode, UserProfile } from "./types";
+import { getLoanDistributedAmount, isCashCollectionPayment, money, toMillis } from "./business-logic.ts";
 
 type WalletBreakdown = {
   opening: number;
   disbursed: number;
   collected: number;
+  rolloverSettlements: number;
   expenses: number;
   investments: number;
   current: number;
@@ -21,20 +22,27 @@ function modeOrCash(value?: PaymentMode | string | null): PaymentMode {
   return value === "PHONE" ? "PHONE" : "CASH";
 }
 
+function paymentMode(payment: Payment & Record<string, any>): PaymentMode {
+  return modeOrCash(payment.paymentMode ?? payment.payment_mode ?? (payment.type === "PHONE" ? "PHONE" : "CASH"));
+}
+
 function inRange(value: unknown, openingDate: number): boolean {
   return toMillis(value) >= openingDate;
 }
 
-function buildBreakdown(opening: number, disbursed: number, collected: number, expenses: number, investments: number): WalletBreakdown {
+function buildBreakdown(opening: number, disbursed: number, collected: number, rolloverSettlements: number, expenses: number, investments: number): WalletBreakdown {
   return {
     opening,
     disbursed,
     collected,
+    rolloverSettlements,
     expenses,
     investments,
     // Investments are capital injections INTO the wallet (money received), so they ADD to balance.
     // Formula: opening + collected + investments - disbursed - expenses
-    current: opening + collected + investments - disbursed - expenses,
+    // Renewal closures offset the new loan's gross disbursement in the cash
+    // roll-forward, but are shown separately from cash collected.
+    current: opening + collected + rolloverSettlements + investments - disbursed - expenses,
   };
 }
 
@@ -62,9 +70,15 @@ export function calculateWalletBalances(
 
   const sumPayments = (mode: PaymentMode) =>
     walletPayments
-      .filter(isRealCollectionPayment)
-      .filter((payment) => modeOrCash(payment.type === "PHONE" ? "PHONE" : payment.paymentMode) === mode)
+      .filter(isCashCollectionPayment)
+      .filter((payment) => paymentMode(payment) === mode)
       .reduce((sum, payment) => sum + money(payment.amountPaid ?? payment.amount_paid), 0);
+
+  const sumRolloverSettlements = (mode: PaymentMode) =>
+    walletPayments
+      .filter((payment) => (payment.paymentType ?? payment.payment_type ?? payment.type) === "RENEWAL_CLOSURE")
+      .filter((payment) => paymentMode(payment) === mode)
+      .reduce((sum, payment) => sum + money(payment.amountPaid ?? payment.amount_paid ?? payment.amount), 0);
 
   const sumExpenses = (mode: PaymentMode) =>
     walletExpenses
@@ -76,8 +90,8 @@ export function calculateWalletBalances(
       .filter((investment) => modeOrCash(investment.payment_mode) === mode)
       .reduce((sum, investment) => sum + money(investment.amount), 0);
 
-  const cash = buildBreakdown(cashOpening, sumLoans("CASH"), sumPayments("CASH"), sumExpenses("CASH"), sumInvestments("CASH"));
-  const phonePe = buildBreakdown(phoneOpening, sumLoans("PHONE"), sumPayments("PHONE"), sumExpenses("PHONE"), sumInvestments("PHONE"));
+  const cash = buildBreakdown(cashOpening, sumLoans("CASH"), sumPayments("CASH"), sumRolloverSettlements("CASH"), sumExpenses("CASH"), sumInvestments("CASH"));
+  const phonePe = buildBreakdown(phoneOpening, sumLoans("PHONE"), sumPayments("PHONE"), sumRolloverSettlements("PHONE"), sumExpenses("PHONE"), sumInvestments("PHONE"));
 
   return {
     openingDate,

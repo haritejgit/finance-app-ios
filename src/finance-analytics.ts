@@ -2,7 +2,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { collection, doc, getDocs, onSnapshot, query, where, getDoc, type Unsubscribe } from "firebase/firestore";
 import { db } from "./firebase";
 import { Customer, Loan, Payment, Village } from "./types";
-import { DAY_MS as DAY, endOfMonth, getLoanDistributedAmount, getLoanPrincipalAmount, isRealCollectionPayment, money, startOfDay, startOfMonth, toMillis, weekStart } from "./business-logic";
+import { DAY_MS as DAY, endOfMonth, getLoanDistributedAmount, getLoanPrincipalAmount, getRenewalCashMovement, isCashCollectionPayment, money, startOfDay, startOfMonth, toMillis, weekStart } from "./business-logic";
 import { getRecordedNetDisbursement } from "./processing-fee";
 import { estimateExpectedCollections } from "./cash-flow-radar";
 import { filterCustomersWithVillage } from "./utils";
@@ -10,6 +10,9 @@ import type { Investment, Expense, NestedExpense } from "./repository";
 import type { InvestmentPlan } from "./investment-planning";
 import { calculateWalletBalances } from "./wallet-balances";
 import { reportAppError } from "./error-logging";
+import { summarizeDueAlerts } from "./dashboard-summary";
+import { calculateLoanOverdue } from "./overdue-calculation";
+import { buildWithdrawalPlannerData, type WithdrawalPlannerData } from "./withdrawal-planner";
 
 export type CustomerState = "paid" | "pending" | "overdue" | "closed";
 
@@ -40,6 +43,8 @@ export type PredictionItem = {
 export type DashboardAnalytics = {
   totals: {
     totalCollection: number;
+    internalRolloverSettlements: number;
+    monthlyRolloverSettlements: number;
     totalDistributed: number;
     pendingAmount: number;
     monthlyRevenue: number;
@@ -120,13 +125,17 @@ export type DashboardAnalytics = {
     dueCount: number;
     lastDueDate: number;
   }[];
+  dueAlertSummary: { overdueAmount: number; customerCount: number; dueMarkCount: number };
+  withdrawalPlannerData?: WithdrawalPlannerData;
   customerStates: Record<string, CustomerState>;
   insights: string[];
   aiInsights: string[];
   routeProgresses?: Record<string, { target: number; collected: number; dueAmount: number; customerCount: number; paidCustomerCount: number; dueCustomerCount: number }>;
 };
 
-const DASHBOARD_CACHE_PREFIX = "dashboardAnalytics:";
+// Version the cache shape so pre-summary snapshots cannot undercount overdue
+// totals after the new full-collection summary is introduced.
+const DASHBOARD_CACHE_PREFIX = "dashboardAnalytics:v3:";
 const memoryAnalyticsCache: Record<string, DashboardAnalytics> = {};
 
 type OwnerDashboardSnapshot = {
@@ -488,26 +497,44 @@ export async function getDashboardAnalytics(
   });
   const previousMonthEnd = endOfMonth(-1);
 
-  const regularPayments = payments.filter(isRealCollectionPayment);
-  const totalCollection = regularPayments.reduce((sum, payment) => sum + payment.amountPaid, 0);
-  const monthlyRevenue = regularPayments
-    .filter((payment) => payment.paymentDate >= monthStart && payment.paymentDate <= monthEnd)
-    .reduce((sum, payment) => sum + payment.amountPaid, 0);
-  const previousMonthlyRevenue = regularPayments
-    .filter((payment) => payment.paymentDate >= previousMonthStart && payment.paymentDate <= previousMonthEnd)
-    .reduce((sum, payment) => sum + payment.amountPaid, 0);
-  const collectionToday = regularPayments
-    .filter((payment) => payment.paymentDate >= todayStart && payment.paymentDate <= todayEnd)
-    .reduce((sum, payment) => sum + payment.amountPaid, 0);
+  // A renewal closure is a settlement, not a cash receipt by itself. Net the
+  // settlement against new lending and report only the external cash movement.
+  const cashCollections = payments.filter(isCashCollectionPayment);
+  const internalRolloverSettlements = payments
+    .filter((payment) => payment.paymentType === "RENEWAL_CLOSURE" || (payment as any).type === "RENEWAL_CLOSURE")
+    .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
+  const cashMovementForPeriod = (start: number, end: number) => {
+    const grossDisbursed = loans
+      .filter((loan) => loan.startDate >= start && loan.startDate <= end && allCustomersById.has(loan.customerId))
+      .reduce((sum, loan) => sum + loan.distributedAmount, 0);
+    const rolloverOffset = payments
+      .filter((payment) => (payment.paymentType === "RENEWAL_CLOSURE" || (payment as any).type === "RENEWAL_CLOSURE")
+        && payment.paymentDate >= start && payment.paymentDate <= end)
+      .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
+    const renewalMovement = getRenewalCashMovement(grossDisbursed, rolloverOffset);
+    return {
+      collected: cashCollections
+        .filter((payment) => payment.paymentDate >= start && payment.paymentDate <= end)
+        .reduce((sum, payment) => sum + money(payment.amountPaid), 0) + renewalMovement.collected,
+      distributed: renewalMovement.distributed,
+    };
+  };
+  const lifetimeCashMovement = cashMovementForPeriod(0, Number.MAX_SAFE_INTEGER);
+  const totalCollection = lifetimeCashMovement.collected;
+  const totalDistributed = lifetimeCashMovement.distributed;
+  const monthlyRolloverSettlements = payments
+    .filter((payment) => (payment.paymentType === "RENEWAL_CLOSURE" || (payment as any).type === "RENEWAL_CLOSURE")
+      && payment.paymentDate >= monthStart && payment.paymentDate <= monthEnd)
+    .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
+  const monthlyCashMovement = cashMovementForPeriod(monthStart, monthEnd);
+  const previousMonthlyCashMovement = cashMovementForPeriod(previousMonthStart, previousMonthEnd);
+  const todayCashMovement = cashMovementForPeriod(todayStart, todayEnd);
+  const monthlyRevenue = monthlyCashMovement.collected;
+  const previousMonthlyRevenue = previousMonthlyCashMovement.collected;
+  const collectionToday = todayCashMovement.collected;
   const pendingAmount = activeLoans.reduce((sum, loan) => sum + loan.balanceAmount, 0);
-  const distributedThisMonth = loans
-    .filter((loan) => allCustomersById.has(loan.customerId))
-    .filter((loan) => loan.startDate >= monthStart && loan.startDate <= monthEnd)
-    .reduce((sum, loan) => sum + loan.distributedAmount, 0);
-  const distributedToday = loans
-    .filter((loan) => allCustomersById.has(loan.customerId))
-    .filter((loan) => loan.startDate >= todayStart && loan.startDate <= todayEnd)
-    .reduce((sum, loan) => sum + loan.distributedAmount, 0);
+  const distributedThisMonth = monthlyCashMovement.distributed;
+  const distributedToday = todayCashMovement.distributed;
 
   // Investment & Expense calculations
   const totalInvestments = investmentsRaw.reduce((sum, inv) => sum + money(inv.amount), 0);
@@ -522,10 +549,7 @@ export async function getDashboardAnalytics(
     .filter((exp) => exp.date >= previousMonthStart && exp.date <= previousMonthEnd)
     .reduce((sum, exp) => sum + money(exp.amount), 0);
 
-  // Net cash position: BF + Investments + Collections - Distributions - Expenses
-  const totalDistributed = loans
-    .filter((loan) => allCustomersById.has(loan.customerId))
-    .reduce((sum, loan) => sum + loan.distributedAmount, 0);
+  // Net cash position: BF + investments + actual receipts - external advances - expenses.
   const netCashPosition = bfAmount + totalInvestments + totalCollection - totalDistributed - totalExpenses;
   const walletBalances = calculateWalletBalances(userProfile, loans as any[], payments as any[], expensesRaw, investmentsRaw);
   const cashWalletBalance = walletBalances.cash.current;
@@ -537,14 +561,11 @@ export async function getDashboardAnalytics(
     const start = currentWeekStart - (7 - index) * 7 * DAY;
     const end = start + 7 * DAY - 1;
     const label = new Date(start).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    const cashMovement = cashMovementForPeriod(start, end);
     return {
       label,
-      collection: regularPayments
-        .filter((payment) => payment.paymentDate >= start && payment.paymentDate <= end)
-        .reduce((sum, payment) => sum + money(payment.amountPaid), 0),
-      distribution: loans
-        .filter((loan) => loan.startDate >= start && loan.startDate <= end && allCustomersById.has(loan.customerId))
-        .reduce((sum, loan) => sum + loan.distributedAmount, 0),
+      collection: cashMovement.collected,
+      distribution: cashMovement.distributed,
       dues: payments.filter((payment) => (payment.paymentType === "DUE" || (payment as any).type === "DUE") && payment.paymentDate >= start && payment.paymentDate <= end).length,
       investments: investmentsRaw
         .filter((inv) => inv.date >= start && inv.date <= end)
@@ -558,16 +579,13 @@ export async function getDashboardAnalytics(
   // Monthly trend (last 6 months)
   const monthlyTrend: MonthlyTrendPoint[] = Array.from({ length: 6 }, (_, index) => {
     const { start, end, label, month, year } = getMonthRange(index - 5); // -5 to 0 = 6 months back to current
+    const cashMovement = cashMovementForPeriod(start, end);
     return {
       label,
       month,
       year,
-      collected: regularPayments
-        .filter((p) => p.paymentDate >= start && p.paymentDate <= end)
-        .reduce((sum, p) => sum + money(p.amountPaid), 0),
-      distributed: loans
-        .filter((l) => l.startDate >= start && l.startDate <= end && allCustomersById.has(l.customerId))
-        .reduce((sum, l) => sum + l.distributedAmount, 0),
+      collected: cashMovement.collected,
+      distributed: cashMovement.distributed,
       invested: investmentsRaw
         .filter((inv) => inv.date >= start && inv.date <= end)
         .reduce((sum, inv) => sum + money(inv.amount), 0),
@@ -580,13 +598,9 @@ export async function getDashboardAnalytics(
   const dailyCashFlow = Array.from({ length: 30 }, (_, index) => {
     const start = todayStart - (29 - index) * DAY;
     const end = start + DAY - 1;
-    const inflow = regularPayments
-      .filter((payment) => payment.paymentDate >= start && payment.paymentDate <= end)
-      .reduce((sum, payment) => sum + money(payment.amountPaid), 0);
-    const outflow =
-      loans
-        .filter((loan) => loan.startDate >= start && loan.startDate <= end && allCustomersById.has(loan.customerId))
-        .reduce((sum, loan) => sum + loan.distributedAmount, 0) +
+    const cashMovement = cashMovementForPeriod(start, end);
+    const inflow = cashMovement.collected;
+    const outflow = cashMovement.distributed +
       expensesRaw
         .filter((expense) => expense.date >= start && expense.date <= end)
         .reduce((sum, expense) => sum + money(expense.amount), 0);
@@ -672,7 +686,7 @@ export async function getDashboardAnalytics(
 
   let expectedCollectionTomorrow = 0;
 
-  const recentTransactions = regularPayments
+  const recentTransactions = cashCollections
     .sort((a, b) => b.paymentDate - a.paymentDate)
     .map((payment) => {
       const customer = payment.customerId ? allCustomersById.get(payment.customerId) : undefined;
@@ -693,61 +707,22 @@ export async function getDashboardAnalytics(
     .slice(0, 8);
 
   const now = Date.now();
-  const oneWeek = 7 * 24 * 60 * 60 * 1000;
-
   // Pre-calculate dues for all active loans
   const dueInfoByCustomerId = new Map<string, { dueCount: number; lastDueDate: number }>();
   activeLoans.forEach((loan) => {
     const customer = customerById.get(loan.customerId);
     if (!customer || !namedListCustomerIds.has(customer.id)) return;
 
-    // Payments for this customer and this loan
+    // Payments for this customer and this loan. Extra installments clear the
+    // oldest missed weeks before a reminder is calculated.
     const customerPayments = paymentsByCustomerAndLoan.get(customer.id)?.get(loan.id) ?? [];
-    const regularPaidWeeks = new Map<number, number>();
-    const dueWeekIndices = new Set<number>();
-    const duePaymentDates: number[] = [];
-
-    customerPayments.forEach((p) => {
-      const diff = startOfDay(p.paymentDate) - startOfDay(loan.startDate);
-      const weekIndex = diff <= 0 ? 0 : Math.max(0, Math.ceil(diff / oneWeek) - 1);
-      if (p.paymentType === "DUE" || p.type === "DUE") {
-        dueWeekIndices.add(weekIndex);
-        duePaymentDates.push(toMillis(p.paymentDate));
-      } else if (isRealCollectionPayment(p)) {
-        regularPaidWeeks.set(weekIndex, (regularPaidWeeks.get(weekIndex) ?? 0) + money(p.amountPaid));
-      }
-    });
-
-    const completedWeeks = Math.max(0, Math.floor((now - startOfDay(loan.startDate)) / oneWeek));
-    let dueCount = 0;
-    let lastDueDate = duePaymentDates.length > 0 ? Math.max(...duePaymentDates) : 0;
-    const maxWeeksToCheck = Math.max(completedWeeks, ...dueWeekIndices);
-
-    for (let i = 0; i < maxWeeksToCheck; i++) {
-      const isCompleted = i < completedWeeks;
-      const amount = regularPaidWeeks.get(i) ?? 0;
-      const weekDeadline = startOfDay(loan.startDate) + (i + 1) * oneWeek;
-
-      const isAutoOverdue = isCompleted && amount === 0;
-      const hasExplicitDue = dueWeekIndices.has(i);
-
-      if (hasExplicitDue || isAutoOverdue) {
-        dueCount++;
-        if (isAutoOverdue) {
-          const autoDueDate = weekDeadline;
-          if (autoDueDate > lastDueDate) {
-            lastDueDate = autoDueDate;
-          }
-        }
-      }
-    }
-
-    if (dueCount > 0) {
-      dueInfoByCustomerId.set(customer.id, { dueCount, lastDueDate });
+    const overdue = calculateLoanOverdue(loan as any, customerPayments as any[], now);
+    if (overdue.dueCount > 0) {
+      dueInfoByCustomerId.set(customer.id, { dueCount: overdue.dueCount, lastDueDate: overdue.lastDueDate });
     }
   });
 
-  const dueAlerts = Array.from(dueInfoByCustomerId.entries())
+  const allDueAlerts = Array.from(dueInfoByCustomerId.entries())
     .map(([customerId, { dueCount, lastDueDate }]) => {
       const customer = customerById.get(customerId)!;
       const village = villageById.get(customer.villageId);
@@ -771,8 +746,24 @@ export async function getDashboardAnalytics(
         return b.dueCount - a.dueCount;
       }
       return b.lastDueDate - a.lastDueDate;
-    })
-    .slice(0, 80);
+    });
+  const dueAlertSummary = summarizeDueAlerts(allDueAlerts);
+  const dueAlerts = allDueAlerts.slice(0, 80);
+  const withdrawalPlannerData = !nestedUserId && (!selectedVillageId || selectedVillageId === "ALL")
+    ? buildWithdrawalPlannerData({
+        loans: loans as any,
+        payments: payments as any,
+        customers: allCustomers as any,
+        expenses: expensesRaw as any,
+        investments: investmentsRaw as any,
+        walletOpeningDate: userProfile.walletOpeningDate,
+        cashOpeningBalance: money(userProfile.cashOpeningBalance),
+        phonePeOpeningBalance: money(userProfile.phonePeOpeningBalance),
+        currentCash: cashWalletBalance + phonePeWalletBalance,
+        overdueExposure: dueAlertSummary.overdueAmount,
+        walletReliable: !!userProfile.walletOpeningDate,
+      })
+    : undefined;
 
   const customerStates: Record<string, CustomerState> = Object.fromEntries(
     customers.map((customer) => {
@@ -864,7 +855,7 @@ export async function getDashboardAnalytics(
   const routeProgresses: Record<string, { target: number; collected: number; dueAmount: number; customerCount: number; paidCustomerCount: number; dueCustomerCount: number }> = {};
   
   const weekStartVal = weekStart(Date.now());
-  const weekPayments = regularPayments.filter(p => p.paymentDate >= weekStartVal);
+  const weekPayments = cashCollections.filter(p => p.paymentDate >= weekStartVal);
   const weekPaidCustomerIds = new Set(weekPayments.map(p => p.customerId));
   const weekCollectionByCustomerId = new Map<string, number>();
   weekPayments.forEach((payment) => {
@@ -939,6 +930,8 @@ export async function getDashboardAnalytics(
   const dashboardAnalytics: DashboardAnalytics = {
     totals: {
       totalCollection,
+      internalRolloverSettlements,
+      monthlyRolloverSettlements,
       totalDistributed,
       pendingAmount,
       monthlyRevenue,
@@ -977,6 +970,8 @@ export async function getDashboardAnalytics(
     cashFlowRadar,
     recentTransactions,
     dueAlerts,
+    dueAlertSummary,
+    withdrawalPlannerData,
     customerStates,
     insights,
     aiInsights,
@@ -984,15 +979,25 @@ export async function getDashboardAnalytics(
   };
 
   if (nestedUserId) {
-    // 1. Calculate collections from nestedTxns (including renewals, excluding dues)
+    // Loan closures settle an old balance during renewal but do not add cash.
     const nestedRegularTxns = nestedTxns.filter(t => t.type === "payment" || t.type === "regular" || t.type === "CASH" || t.type === "PHONE" || t.type === "RENEWAL_CLOSURE");
-    const totalColl = nestedRegularTxns.reduce((sum, t) => sum + money(t.amount), 0);
-    
-    const monthlyRev = nestedRegularTxns
+    const nestedCashTxns = nestedRegularTxns.filter(t => t.type !== "RENEWAL_CLOSURE");
+    const nestedRolloverSettlements = nestedRegularTxns
+      .filter(t => t.type === "RENEWAL_CLOSURE")
+      .reduce((sum, t) => sum + money(t.amount), 0);
+    const rawTotalColl = nestedCashTxns.reduce((sum, t) => sum + money(t.amount), 0);
+    const monthlyRolloverSettlements = nestedRegularTxns
+      .filter(t => t.type === "RENEWAL_CLOSURE" && t.date >= monthStart && t.date <= monthEnd)
+      .reduce((sum, t) => sum + money(t.amount), 0);
+    const todayRolloverSettlements = nestedRegularTxns
+      .filter(t => t.type === "RENEWAL_CLOSURE" && t.date >= todayStart && t.date <= todayEnd)
+      .reduce((sum, t) => sum + money(t.amount), 0);
+
+    const rawMonthlyRev = nestedCashTxns
       .filter(t => t.date >= monthStart && t.date <= monthEnd)
       .reduce((sum, t) => sum + money(t.amount), 0);
       
-    const collToday = nestedRegularTxns
+    const rawCollToday = nestedCashTxns
       .filter(t => t.date >= todayStart && t.date <= todayEnd)
       .reduce((sum, t) => sum + money(t.amount), 0);
 
@@ -1000,27 +1005,37 @@ export async function getDashboardAnalytics(
     const nestedRenewalDisbursements = nestedTxns.filter(t => t.type === "RENEWAL_DISBURSEMENT");
     const nestedNetDisbursed = (record: any, principal: number) => getRecordedNetDisbursement({ principalAmount: principal, processingFeeCharged: record.processingFeeCharged, processingFeeAmount: record.processingFeeAmount });
     
-    const totalDisb = nestedCusts.reduce((sum, c) => sum + nestedNetDisbursed(c, money(c.principal)), 0)
+    const grossTotalDisb = nestedCusts.reduce((sum, c) => sum + nestedNetDisbursed(c, money(c.principal)), 0)
       + nestedRenewalDisbursements.reduce((sum, t) => sum + nestedNetDisbursed(t, money(t.amount)), 0);
 
-    const disbThisMonth = nestedCusts
+    const grossDisbThisMonth = nestedCusts
       .filter(c => c.createdAt >= monthStart && c.createdAt <= monthEnd)
       .reduce((sum, c) => sum + nestedNetDisbursed(c, money(c.principal)), 0)
       + nestedRenewalDisbursements
       .filter(t => t.date >= monthStart && t.date <= monthEnd)
       .reduce((sum, t) => sum + nestedNetDisbursed(t, money(t.amount)), 0);
 
-    const disbToday = nestedCusts
+    const grossDisbToday = nestedCusts
       .filter(c => c.createdAt >= todayStart && c.createdAt <= todayEnd)
       .reduce((sum, c) => sum + nestedNetDisbursed(c, money(c.principal)), 0)
       + nestedRenewalDisbursements
       .filter(t => t.date >= todayStart && t.date <= todayEnd)
       .reduce((sum, t) => sum + nestedNetDisbursed(t, money(t.amount)), 0);
 
+    const totalRenewalMovement = getRenewalCashMovement(grossTotalDisb, nestedRolloverSettlements);
+    const monthlyRenewalMovement = getRenewalCashMovement(grossDisbThisMonth, monthlyRolloverSettlements);
+    const todayRenewalMovement = getRenewalCashMovement(grossDisbToday, todayRolloverSettlements);
+    const totalColl = rawTotalColl + totalRenewalMovement.collected;
+    const totalDisb = totalRenewalMovement.distributed;
+    const monthlyRev = rawMonthlyRev + monthlyRenewalMovement.collected;
+    const collToday = rawCollToday + todayRenewalMovement.collected;
+    const disbThisMonth = monthlyRenewalMovement.distributed;
+    const disbToday = todayRenewalMovement.distributed;
+
     // 3. Calculate wallet balances
     let cashColl = 0;
     let phonePeColl = 0;
-    nestedRegularTxns.forEach(t => {
+    nestedCashTxns.forEach(t => {
       const tNotes = t.notes || "";
       const isPhone = tNotes.toUpperCase().includes("PHONE") || t.type === "PHONE";
       if (isPhone) phonePeColl += money(t.amount);
@@ -1043,8 +1058,19 @@ export async function getDashboardAnalytics(
       else disburseCash += actualDisb;
     });
 
-    const cashWalletBal = cashColl - disburseCash;
-    const phonePeWalletBal = phonePeColl - disbursePhone;
+    let cashRollover = 0;
+    let phonePeRollover = 0;
+    nestedRegularTxns.filter(t => t.type === "RENEWAL_CLOSURE").forEach((closure) => {
+      const matchingDisbursement = nestedRenewalDisbursements
+        .filter((disbursement) => disbursement.customerId === closure.customerId && Math.abs(disbursement.date - closure.date) <= 2)
+        .sort((a, b) => Math.abs(a.date - closure.date) - Math.abs(b.date - closure.date))[0];
+      const notes = matchingDisbursement?.notes || "";
+      const isPhone = notes.toUpperCase().includes("PHONE") || matchingDisbursement?.type === "PHONE";
+      if (isPhone) phonePeRollover += money(closure.amount);
+      else cashRollover += money(closure.amount);
+    });
+    const cashWalletBal = cashColl + cashRollover - disburseCash;
+    const phonePeWalletBal = phonePeColl + phonePeRollover - disbursePhone;
 
     // 4. Calculate expenses for nested user
     const nestedExpensesToday = nestedExpenses
@@ -1060,6 +1086,8 @@ export async function getDashboardAnalytics(
 
     dashboardAnalytics.totals = {
       totalCollection: totalColl,
+      internalRolloverSettlements: nestedRolloverSettlements,
+      monthlyRolloverSettlements,
       totalDistributed: totalDisb,
       pendingAmount: pendingAmount, // remains the master's pending amount to show how much is left to collect
       monthlyRevenue: monthlyRev,
@@ -1095,7 +1123,7 @@ export async function getDashboardAnalytics(
       investmentPlans: [],
     };
 
-    dashboardAnalytics.recentTransactions = nestedTxns
+    dashboardAnalytics.recentTransactions = nestedCashTxns
       .sort((a, b) => b.date - a.date)
       .slice(0, 8)
       .map(t => ({

@@ -1,5 +1,7 @@
 {
-  "compilerOptions": {},
+  "compilerOptions": {
+    "allowImportingTsExtensions": true
+  },
   "extends": "expo/tsconfig.base",
   "exclude": ["dist", "dist-test", "node_modules"]
 }
