@@ -1637,15 +1637,6 @@ export default function ProfileScreen() {
                   <Text style={styles.headerText}>{fullAadhaar}</Text>
                 </View>
               </View>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="WhatsApp Reminder"
-                style={styles.whatsappReminderAction}
-                onPress={askToSendWhatsAppReminder}
-              >
-                <Icon name="logo-whatsapp" size={17} color="#1E7A4C" />
-                <Text style={styles.whatsappReminderActionText}>WhatsApp Reminder</Text>
-              </Pressable>
             </View>
 
             {/* Stats Cards */}
@@ -1748,20 +1739,24 @@ export default function ProfileScreen() {
                             <Icon name={weekIcon as any} size={14} color={iconColor} />
                           </View>
                           <Text style={styles.timelineWeekLabel}>W{week.index + 1}</Text>
-                          {selectedTimelineWeek === week.index ? (
-                            <View style={styles.timelineTooltip}>
-                              <Text style={styles.timelineTooltipText}>
-                                Rs.{Math.round(week.amount).toLocaleString("en-IN")}
-                              </Text>
-                              <Text style={styles.timelineTooltipDate}>
-                                {formatPersonalCycleRange(week.date)}
-                              </Text>
-                            </View>
-                          ) : null}
                         </Pressable>
                       );
                     })}
                   </ScrollView>
+                  {selectedTimelineWeek !== null ? (() => {
+                    const selectedWeek = paymentTimeline.find((week) => week.index === selectedTimelineWeek);
+                    if (!selectedWeek) return null;
+                    return (
+                      <View style={styles.timelineSelectedDetails}>
+                        <Text style={styles.timelineSelectedAmount}>
+                          W{selectedWeek.index + 1} · Rs.{Math.round(selectedWeek.amount).toLocaleString("en-IN")}
+                        </Text>
+                        <Text style={styles.timelineSelectedDate}>
+                          {formatPersonalCycleRange(selectedWeek.date)}
+                        </Text>
+                      </View>
+                    );
+                  })() : null}
                 </View>
               );
             })() : null}
@@ -1903,6 +1898,15 @@ export default function ProfileScreen() {
               <Pressable style={[styles.iconBtn, noTextSelection]} onPress={exportLedger}>
                 <Icon name="download-outline" size={21} color={colors.blue2} />
                 <Text selectable={false} style={[styles.iconBtnLabel, { color: colors.primary }]}>Ledger</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="WhatsApp Reminder"
+                accessibilityHint="Opens WhatsApp with the customer’s dues after confirmation."
+                style={[styles.iconBtn, noTextSelection]}
+                onPress={askToSendWhatsAppReminder}
+              >
+                <Icon name="logo-whatsapp" size={22} color="#1E7A4C" />
               </Pressable>
               <Pressable
                 style={[styles.iconBtn, noTextSelection, !hasCustomerCoordinates(customer) && styles.iconBtnDisabled]}
@@ -3286,8 +3290,6 @@ const styles = StyleSheet.create({
   headerInfoRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   headerIcon: { fontSize: 14, width: 20 },
   headerText: { color: "#C4D2E2", fontSize: 12.5, fontWeight: "700" },
-  whatsappReminderAction: { minHeight: 42, alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 10, backgroundColor: "#E4F3EA", paddingHorizontal: 12, paddingVertical: 9 },
-  whatsappReminderActionText: { color: "#1E7A4C", fontSize: 12, fontWeight: "900" },
   phoneLink: { color: "#C4D2E2", textDecorationLine: "underline" },
   
   // Stats Row Styles
@@ -3316,12 +3318,12 @@ const styles = StyleSheet.create({
   timelineTitle: { color: "#12294A", fontSize: 14, fontWeight: "900" },
   timelineSubtitleText: { color: "#9AA6B2", fontSize: 11.5, fontWeight: "700" },
   timelineRow: { gap: 10, paddingVertical: 4 },
-  timelineItem: { width: 48, minHeight: 72, alignItems: "center" },
+  timelineItem: { width: 48, minHeight: 48, alignItems: "center" },
   timelineCircle: { width: 32, height: 32, borderRadius: 16, borderWidth: 1, alignItems: "center", justifyContent: "center" },
   timelineWeekLabel: { fontSize: 10, fontWeight: "800", marginTop: 5, color: "#6B7A8D" },
-  timelineTooltip: { position: "absolute", top: 46, minWidth: 80, borderRadius: 10, borderWidth: 1, borderColor: "#E1E6ED", backgroundColor: "#FFFFFF", paddingHorizontal: 8, paddingVertical: 6, zIndex: 2 },
-  timelineTooltipText: { fontSize: 11, fontWeight: "900", textAlign: "center", color: "#12294A" },
-  timelineTooltipDate: { fontSize: 10, fontWeight: "700", textAlign: "center", marginTop: 2, color: "#6B7A8D" },
+  timelineSelectedDetails: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6, borderRadius: 9, borderWidth: 1, borderColor: "#E1E6ED", backgroundColor: "#F8FAFC", paddingHorizontal: 10, paddingVertical: 8 },
+  timelineSelectedAmount: { color: "#12294A", fontSize: 11, fontWeight: "900" },
+  timelineSelectedDate: { flex: 1, color: "#6B7A8D", fontSize: 10, fontWeight: "700", textAlign: "right" },
   
   // Info Section Styles
   infoContainer: { backgroundColor: "#FFFFFF", borderRadius: 12, padding: 12, borderWidth: 1, borderColor: "#E1E6ED" },
