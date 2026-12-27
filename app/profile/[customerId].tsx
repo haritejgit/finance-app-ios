@@ -2,9 +2,6 @@ import { LinearGradient } from "expo-linear-gradient";
 import { useLocalSearchParams, router, useFocusEffect } from "expo-router";
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DateTimePicker from "@react-native-community/datetimepicker";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import Clipboard from "@react-native-clipboard/clipboard";
-import { Image } from "expo-image";
 import {
   Alert as RNAlert,
   Dimensions,
@@ -76,6 +73,7 @@ import { translateTelugu } from "../../src/exports";
 import { openCustomerLedgerPrint } from "../../src/exports";
 import { calculateCreditScore } from "../../src/credit-score";
 import { showToast } from "../../src/notify";
+import { sendUpiQrWithFeedback } from "../../src/whatsapp-upi-qr";
 import { loadCustomerPhotos, photoErrorMessage, type CustomerPhotoSummary } from "../../src/customer-photos";
 
 const noTextSelection = Platform.OS === "web" ? ({ userSelect: "none", WebkitUserSelect: "none" } as any) : undefined;
@@ -355,9 +353,6 @@ export default function ProfileScreen() {
   const [nestedTransactions, setNestedTransactions] = useState<any[]>([]);
   const [showPreviousHistory, setShowPreviousHistory] = useState(false);
   const [payOpen, setPayOpen] = useState(false);
-  const [selectedQrCustomer, setSelectedQrCustomer] = useState<{ customer: Customer; loan: Loan } | null>(null);
-  const [qrCustomAmount, setQrCustomAmount] = useState<string>("");
-  const [agentUpiId, setAgentUpiId] = useState("karthikeyafinance@ybl");
   const [dueOpen, setDueOpen] = useState(false);
   const [renewOpen, setRenewOpen] = useState(false);
   const [renewalPhoneDecision, setRenewalPhoneDecision] = useState<PhoneVerificationDecision>({ phone: "", status: "pending" });
@@ -733,18 +728,6 @@ export default function ProfileScreen() {
     setIsLoading(true);
   }, [activeCustomerId]);
   
-  // On initial load, load the recipient UPI ID from AsyncStorage
-  useEffect(() => {
-    AsyncStorage.getItem("agent_upi_id").then((id) => {
-      if (id) setAgentUpiId(id);
-    });
-  }, []);
-
-  const saveUpiId = async (id: string) => {
-    setAgentUpiId(id);
-    await AsyncStorage.setItem("agent_upi_id", id);
-  };
-
   // Load and reload on dependency changes
   useFocusEffect(useCallback(() => {
     // Wait for Firebase Auth to resolve before fetching
@@ -1886,10 +1869,8 @@ export default function ProfileScreen() {
               {customer && loan && (
                 <Pressable
                   style={[styles.iconBtn, noTextSelection]}
-                  onPress={() => {
-                    setSelectedQrCustomer({ customer, loan });
-                    setQrCustomAmount(Math.round(getSuggestedPaymentAmount(loan)).toString());
-                  }}
+                  onPress={() => sendUpiQrWithFeedback(customer.id)}
+                  accessibilityLabel={`Send UPI QR to ${customer.name} via WhatsApp Business`}
                 >
                   <Icon name="qr-code" size={21} color={colors.paidGreen} />
                   <Text selectable={false} style={[styles.iconBtnLabel, { color: colors.primary }]}>UPI QR</Text>
@@ -3151,118 +3132,6 @@ export default function ProfileScreen() {
         </KeyboardAvoidingView>
       </Modal>
 
-      {/* Surprise UPI Payment QR Code Modal */}
-      <Modal
-        visible={selectedQrCustomer !== null}
-        animationType="slide"
-        transparent={true}
-        onRequestClose={() => setSelectedQrCustomer(null)}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={[styles.qrModalContent, { backgroundColor: "#1E293B", borderColor: "#334155" }]}>
-            <View style={styles.qrModalHeader}>
-              <Text style={[styles.qrModalTitle, { color: "#FFFFFF" }]}>Collect Payment via UPI QR</Text>
-              <Pressable style={styles.qrCloseBtn} onPress={() => setSelectedQrCustomer(null)}>
-                <Icon name="close" size={24} color="#94A3B8" />
-              </Pressable>
-            </View>
-
-            {selectedQrCustomer && (() => {
-              const suggestedVal = Math.round(getSuggestedPaymentAmount(selectedQrCustomer.loan));
-              const activeQrAmount = Number(qrCustomAmount) > 0 ? Number(qrCustomAmount) : suggestedVal;
-
-              return (
-                <ScrollView contentContainerStyle={styles.qrModalScroll}>
-                  <Text style={[styles.qrCustName, { color: "#38BDF8" }]}>
-                    {selectedQrCustomer.customer.name}
-                  </Text>
-                  
-                  {/* Editable Payment Amount */}
-                  <View style={[styles.qrAmountContainer, { backgroundColor: "rgba(16,185,129,0.12)", borderColor: "rgba(16,185,129,0.3)", borderWidth: 1 }]}>
-                    <Text style={[styles.qrAmountLabel, { color: "#94A3B8" }]}>Payment Amount (Editable)</Text>
-                    <TextInput
-                      style={[styles.input, { backgroundColor: "#0F172A", borderColor: "#22C55E", color: "#4ADE80", fontSize: 22, fontWeight: "900", textAlign: "center", marginTop: 6, width: 180, borderRadius: 10 }]}
-                      value={qrCustomAmount}
-                      onChangeText={setQrCustomAmount}
-                      keyboardType="numeric"
-                      placeholder="Amount"
-                      placeholderTextColor="#64748B"
-                    />
-                  </View>
-
-                  {/* QR Code Image */}
-                  <View style={styles.qrImageContainer}>
-                    <Image
-                      source={{
-                        uri: `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(
-                          `upi://pay?pa=${agentUpiId.trim()}&pn=KarthikeyaFinance&am=${activeQrAmount}&cu=INR&tn=${encodeURIComponent(`Finance Payment - ${selectedQrCustomer.customer.name}`)}`
-                        )}`,
-                      }}
-                      style={styles.qrImage}
-                      contentFit="contain"
-                    />
-                  </View>
-
-                  {/* UPI ID Settings Input */}
-                  <View style={styles.upiInputSection}>
-                    <Text style={[styles.upiInputLabel, { color: "#CBD5E1" }]}>
-                      Recipient UPI ID (to receive payment):
-                    </Text>
-                    <TextInput
-                      style={[styles.input, { backgroundColor: "#0F172A", borderColor: "#475569", color: "#FFFFFF", marginTop: 6 }]}
-                      value={agentUpiId}
-                      onChangeText={saveUpiId}
-                      placeholder="Enter UPI ID (e.g. name@paytm)"
-                      placeholderTextColor="#64748B"
-                      autoCapitalize="none"
-                    />
-                  </View>
-
-                  {/* UPI Link Display & Copy */}
-                  <Pressable
-                    style={styles.copyLinkBtn}
-                    onPress={async () => {
-                      const link = `upi://pay?pa=${agentUpiId.trim()}&pn=KarthikeyaFinance&am=${activeQrAmount}&cu=INR&tn=Payment`;
-                      await Clipboard.setString(link);
-                      showToast("success", "UPI Link Copied", "UPI Payment URL copied to clipboard.");
-                    }}
-                  >
-                    <Icon name="copy-outline" size={14} color={colors.primary} />
-                    <Text style={[styles.copyLinkText, { color: colors.primary }]}>Copy UPI URI Link</Text>
-                  </Pressable>
-
-                  {/* Log / Record Payment Button directly inside modal */}
-                  <View style={styles.qrPayButtonsRow}>
-                    <Pressable
-                      style={[styles.qrPayBtn, { backgroundColor: "#1E7A4C" }]}
-                      onPress={() => {
-                        setSelectedQrCustomer(null);
-                        setAmount(activeQrAmount.toString());
-                        setMode("CASH");
-                        setPayOpen(true);
-                      }}
-                    >
-                      <Text style={styles.qrPayBtnText}>Paid Cash (Rs.{activeQrAmount})</Text>
-                    </Pressable>
-
-                    <Pressable
-                      style={[styles.qrPayBtn, { backgroundColor: "#5F259F" }]}
-                      onPress={() => {
-                        setSelectedQrCustomer(null);
-                        setAmount(activeQrAmount.toString());
-                        setMode("PHONE");
-                        setPayOpen(true);
-                      }}
-                    >
-                      <Text style={styles.qrPayBtnText}>Paid PhonePe (Rs.{activeQrAmount})</Text>
-                    </Pressable>
-                  </View>
-                </ScrollView>
-              );
-            })()}
-          </View>
-        </View>
-      </Modal>
 
     </LinearGradient>
     </AnimatedScreen>
@@ -3544,26 +3413,7 @@ const styles = StyleSheet.create({
   backBtn: { backgroundColor: colors.white, borderRadius: 12, paddingVertical: 12, paddingHorizontal: 24 },
   backBtnText: { color: colors.blue2, fontWeight: "700", fontSize: 16 },
   
-  // QR Modal Styles
   modalOverlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.5)", justifyContent: "center" },
-  qrModalContent: { width: "90%", maxWidth: 400, borderRadius: 20, borderWidth: 1, padding: 18, alignSelf: "center", shadowColor: "#000", shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.15, shadowRadius: 10, elevation: 6 },
-  qrModalHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 12 },
-  qrModalTitle: { fontSize: 18, fontWeight: "900" },
-  qrCloseBtn: { padding: 4 },
-  qrModalScroll: { alignItems: "center", paddingBottom: 10 },
-  qrCustName: { fontSize: 16, fontWeight: "700", marginBottom: 14, textAlign: "center" },
-  qrAmountContainer: { paddingHorizontal: 16, paddingVertical: 10, borderRadius: 12, backgroundColor: "rgba(46,125,50,0.08)", alignItems: "center", marginBottom: 16 },
-  qrAmountLabel: { fontSize: 11, color: colors.textSecondary, fontWeight: "600", textTransform: "uppercase", letterSpacing: 0.5 },
-  qrAmountValue: { fontSize: 24, fontWeight: "900", marginTop: 2 },
-  qrImageContainer: { width: 220, height: 220, padding: 10, backgroundColor: colors.white, borderRadius: 16, shadowColor: "#000", shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.1, shadowRadius: 6, elevation: 3, alignItems: "center", justifyContent: "center", marginBottom: 16 },
-  qrImage: { width: 200, height: 200 },
-  upiInputSection: { width: "100%", marginBottom: 14 },
-  upiInputLabel: { fontSize: 12, fontWeight: "700", marginBottom: 6 },
-  copyLinkBtn: { flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 20, backgroundColor: "rgba(21,101,192,0.08)", marginBottom: 18 },
-  copyLinkText: { fontSize: 12, fontWeight: "800" },
-  qrPayButtonsRow: { flexDirection: "row", gap: 10, width: "100%", marginTop: 8 },
-  qrPayBtn: { flex: 1, paddingVertical: 12, borderRadius: 12, alignItems: "center", justifyContent: "center" },
-  qrPayBtnText: { color: colors.white, fontSize: 14, fontWeight: "900" },
   // Smart Loan Recommendation
   loanRecoCard: { backgroundColor: "#E4F3EA", borderRadius: 14, borderWidth: 1, borderColor: "#BFE0CC", padding: 14, marginHorizontal: 14, marginBottom: 14 },
   loanRecoHeader: { flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 10 },
